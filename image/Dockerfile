@@ -40,24 +40,41 @@ RUN printf 'Acquire::Retries "5";\nAcquire::http::Timeout "60";\nAcquire::https:
  && apt-get install -y --no-install-recommends ca-certificates curl gnupg sudo \
  && rm -rf /var/lib/apt/lists/*
 
-COPY scripts/ /opt/gha/build/
+COPY scripts/lib.sh scripts/run-step.sh /opt/gha/build/
 
-# One layer per step: cached rebuilds, skipped steps are no-ops.
+# One layer per step: cached rebuilds, skipped steps are no-ops. Each script is
+# copied just before its step, so an edit keeps the layers before it.
+COPY scripts/00-base.sh /opt/gha/build/
 RUN /opt/gha/build/run-step.sh 00-base       "$FLAVOR"
+COPY scripts/10-git.sh /opt/gha/build/
 RUN /opt/gha/build/run-step.sh 10-git        "$FLAVOR"
+COPY scripts/20-docker.sh /opt/gha/build/
 RUN /opt/gha/build/run-step.sh 20-docker     "$FLAVOR"
+COPY scripts/30-python.sh /opt/gha/build/
 RUN /opt/gha/build/run-step.sh 30-python     "$FLAVOR"
+COPY scripts/31-node.sh /opt/gha/build/
 RUN NODE_MAJOR="$NODE_MAJOR" /opt/gha/build/run-step.sh 31-node "$FLAVOR"
+COPY scripts/40-cli.sh /opt/gha/build/
 RUN /opt/gha/build/run-step.sh 40-cli        "$FLAVOR"
+COPY scripts/50-go.sh /opt/gha/build/
 RUN /opt/gha/build/run-step.sh 50-go         "$FLAVOR"
+COPY scripts/51-java.sh /opt/gha/build/
 RUN /opt/gha/build/run-step.sh 51-java       "$FLAVOR"
+COPY scripts/52-dotnet.sh /opt/gha/build/
 RUN /opt/gha/build/run-step.sh 52-dotnet     "$FLAVOR"
+COPY scripts/53-rust.sh /opt/gha/build/
 RUN /opt/gha/build/run-step.sh 53-rust       "$FLAVOR"
+COPY scripts/54-languages.sh /opt/gha/build/
 RUN /opt/gha/build/run-step.sh 54-languages  "$FLAVOR"
+COPY scripts/55-powershell.sh /opt/gha/build/
 RUN /opt/gha/build/run-step.sh 55-powershell "$FLAVOR"
+COPY scripts/56-browsers.sh /opt/gha/build/
 RUN /opt/gha/build/run-step.sh 56-browsers   "$FLAVOR"
+COPY scripts/57-cloud.sh /opt/gha/build/
 RUN /opt/gha/build/run-step.sh 57-cloud      "$FLAVOR"
+COPY scripts/58-ci-stack.sh /opt/gha/build/
 RUN /opt/gha/build/run-step.sh 58-ci-stack   "$FLAVOR"
+COPY scripts/99-finalize.sh /opt/gha/build/
 RUN /opt/gha/build/run-step.sh 99-finalize   "$FLAVOR"
 
 COPY --chmod=0755 entrypoint.sh /opt/gha/entrypoint.sh

@@ -28,7 +28,9 @@ version yet, the image is built locally instead. `gha-runners build --local` alw
 builds locally; `PREBUILT_IMAGE=` in `/etc/gha-runners/config.env` turns pulling off, or
 points it at your own registry (see [Forking](forking.md)). `.github/workflows/image.yml` publishes all three
 flavors on every change to `image/` and every Monday, so security updates arrive with
-`gha-runners update`.
+`gha-runners update`. A build for a change reuses the layers of the last published image up
+to the first changed step, so an update only pulls what changed; the Monday and manual
+builds use no cache.
 
 `full` and `full-plus` are built from thousands of small files. On a host with only
 spinning disks (HDD) or less than 8 GB RAM a local build can take 1-2 hours, so the

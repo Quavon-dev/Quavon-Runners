@@ -120,7 +120,7 @@ stale_name_recovery() {
   systemctl --no-block restart docker.service
 }
 
-# --pull never: the image is always built locally, never fetched from a registry
+# --pull never: `gha-runners build` and `update` provide the image (built or pulled); a start must not fetch one
 create_err="$(mktemp)"
 if ! id="$(docker create --rm --init --pull never \
   --name "gha-${name}" \
