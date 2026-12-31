@@ -1,0 +1,3 @@
+#!/bin/bash
+# Also findmnt, losetup and resize2fs (symlinks): no loop devices in the tests.
+source "$(dirname "$0")/_common"; log "${0##*/} $*"

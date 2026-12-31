@@ -68,7 +68,8 @@ Every step shows a spinner with what's running and how long it has taken, then a
 ✔. Long steps (OS update, Docker, image build) show their current sub-step. All
 command output goes to `/tmp/gha-runners-install-<date>.log`. If a step fails,
 you get a ✖ plus that step's output. `VERBOSE=1` shows all output live, and
-`DEBUG=1` adds a shell trace in `/tmp/gha-install.log`.
+`DEBUG=1` adds a shell trace in `/tmp/gha-install.log` (readable by root only, without
+the registration token and PAT).
 
 If the SSH or web-console session drops, the installer keeps running in the
 background and writes everything to the log: `tail -f /tmp/gha-runners-install-*.log`.
@@ -103,7 +104,7 @@ any further jobs wait in GitHub's queue. You choose where the runners live:
 | Layout | What you get | Use when |
 |---|---|---|
 | `shared` (default) | 1 LXC, *N* runners, one Docker, disk and image | light jobs from trusted repos; least overhead |
-| `separate` | *N* LXCs, 1 runner each, each with its own firewall and Docker | Docker builds, `services:` or `container:` jobs, heavy builds, untrusted or mixed repos |
+| `separate` | *N* LXCs, 1 runner each, each with its own firewall and Docker | Docker builds, `services:` or `container:` jobs, heavy builds |
 
 In `shared`, the per-runner cap only covers the runner itself. Containers a job
 starts (`docker build`, `services:`, `container:` jobs) share the whole LXC, so one
@@ -115,7 +116,9 @@ per extra container. The image is built only once and copied to the others. All
 runners are registered before the build, so the 1-hour pair code doesn't expire.
 With a static IP, the address is counted up per container (`.50`, `.51`, …).
 The LXCs of a `separate` install share one cache directory
-([One cache for several LXCs](caching.md#one-cache-for-several-lxcs)).
+([One cache for several LXCs](caching.md#one-cache-for-several-lxcs)), so their
+repositories must trust each other. For repositories that don't, run the installer once
+per repository with one runner: those LXCs share nothing.
 
 ## Sizing
 
@@ -195,7 +198,7 @@ effectively have root there.
 | Rule | Effect |
 |---|---|
 | inbound policy `DROP` | no connections into the container (`pct enter` still works) |
-| `REJECT` to 10/8, 172.16/12, 192.168/16, 100.64/10, 169.254/16, multicast | LAN, CGNAT and link-local blocked |
+| `REJECT` to 10/8, 172.16/12, 192.168/16, 100.64/10, 169.254/16, 0/8, multicast, 240/4 with broadcast | LAN, CGNAT, link-local and broadcasts blocked |
 | `REJECT` to the Proxmox host's own IPs | host blocked even if it has public addresses |
 | `REJECT` all IPv6 | LAN devices with global IPv6 addresses can't be reached |
 | DNS via [DNS.SB](https://dns.sb/) (`185.222.222.222` / `45.11.45.11`), kept even when DHCP hands out a LAN resolver | a LAN resolver isn't needed |
@@ -235,6 +238,7 @@ Other variables: `LAYOUT=shared|separate`, `SIZE=custom` with `RUNNER_CPUS` / `R
 (override the totals), `NET_ISOLATION=internet|lan`, `DNS_SERVERS`, `LAN_ALLOW=10.0.0.5,10.0.10.0/24`,
 `RUNNER_MODE=ephemeral` with `GH_PAT`, `RUNNER_PREFIX`, `RUNNER_GROUP`,
 `SHARED_CACHE_GB` / `SHARED_CACHE_HOST` (shared cache of the `separate` layout), `CT_HOSTNAME`, `SWAP`, `CPU_UNITS` (CPU priority, 1-10000, default 50), `ZFS_SYNC=disabled|standard`, `BRIDGE`, `NET_IP` / `NET_GW`, `VLAN`, `SSH_KEYS`, `UNPRIVILEGED`,
+`ROOT_STORAGE` / `TMPL_STORAGE` (Proxmox storages for the disk and the template), `APPARMOR_UNCONFINED=1` (see [Security](security.md)),
 `REPO_URL` / `REPO_BRANCH` (forks, see [Forking](forking.md)).
 
 For a private fork, clone it on the Proxmox host and run `./install.sh`. The local

@@ -12,7 +12,7 @@ permissions: {}
 
 concurrency:
   group: image-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   publish:
@@ -43,21 +43,25 @@ jobs:
           df -h /
 
       - name: Build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
           IMAGE="ghcr.io/${OWNER,,}/gha-runner"
           echo "IMAGE=${IMAGE}" >>"$GITHUB_ENV"
           tree="$(git rev-parse HEAD:image)"
+          # Only pushes reuse layers: scheduled and manual builds deliver the security updates.
+          cache=()
+          [[ "$GITHUB_EVENT_NAME" != push ]] || cache=(--cache-from "${IMAGE}:${FLAVOR}")
           docker build --pull --progress=plain --build-arg FLAVOR="$FLAVOR" \
+            --build-arg BUILDKIT_INLINE_CACHE=1 "${cache[@]}" \
             --label org.opencontainers.image.source="$SOURCE" \
             --label org.opencontainers.image.revision="$GITHUB_SHA" \
             -t "${IMAGE}:${FLAVOR}-${tree}" -t "${IMAGE}:${FLAVOR}" image
 
       - name: Push
         id: push
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
           for attempt in 1 2 3; do
             if docker push --all-tags "$IMAGE"; then
               digest="$(docker buildx imagetools inspect "${IMAGE}:${FLAVOR}" --format '{{json .Manifest}}' | jq -r .digest)"

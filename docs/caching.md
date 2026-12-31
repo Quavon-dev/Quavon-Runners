@@ -96,11 +96,21 @@ All cache servers listen only on the `docker0` address (`172.17.0.1`), on the ho
 network: runners, job containers and buildx builders reach them, the LAN doesn't (on
 Proxmox the host firewall drops inbound traffic to the LXC anyway).
 
-From 80% disk all caches are dropped together with unused images (see [Full disk](operations.md#full-disk)).
+From 80% disk unused Docker data is removed, and the caches are dropped only if the disk
+is still over 70% full (see [Full disk](operations.md#full-disk)).
 They refill on the next jobs. `gha-runners doctor` shows their state and size.
 
 The caches are shared by every job on the LXC, across repositories. Only attach
 repositories that trust each other (see [Security](security.md)).
+
+## Workflow tips
+
+- **Docker builds:** `docker/setup-buildx-action` creates an empty builder for each job, so
+  `RUN --mount=type=cache` data is lost. With `driver: docker` the build uses the LXC's own
+  persistent BuildKit cache, shared by all repositories on that LXC; multi-platform builds
+  and `type=gha` export don't work there.
+- **Go:** set `cache: false` on `setup-go`. Go's module and build caches already persist on
+  the runner, and unpacking the archive costs 10-20 s per job ([benchmarks](../benchmarks/README.md)).
 
 ## One cache for several LXCs
 
@@ -114,18 +124,24 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/Quavon-dev/Quavon-Runner
 ```
 
 - The host keeps the caches in `/var/lib/gha-runners-cache`: a ZFS dataset with a quota
-  when the LXCs are on ZFS, otherwise a directory, if its disk has room. It's mounted
+  when the LXCs are on ZFS, otherwise a disk image of that size
+  (`/var/lib/gha-runners-cache.img`), so jobs can't fill the host's disk. A plain
+  directory from an earlier version stays as it is. It's mounted
   into every LXC at `/var/lib/gha-runners/shared` (not included in backups).
-- The size is 30 GB; `SHARED_CACHE_GB=60` in front of the command changes it.
+- The size is 30 GB; `SHARED_CACHE_GB=60` in front of the command changes it. A disk image
+  can grow, but not shrink. To remove it, remove the mount from every LXC, run
+  `umount /var/lib/gha-runners-cache && rmdir /var/lib/gha-runners-cache`, then delete its line
+  in `/etc/fstab` and the `.img` file.
 - From 80% of it, the package and Git caches, the apt cache and the mirrors are cleared (by
-  the LXC serving them for the last two); the actions cache stays within 40% by itself.
+  the LXC serving them for the last two), and the tool cache if that wasn't enough; the actions cache stays within 40% by itself.
 - Each cache server runs in exactly one LXC, the first that takes its lock. The others
   forward their ports to it through a Unix socket in the shared directory, so no
   firewall rule or fixed IP is needed. If that LXC stops, another one takes over within
   seconds, with the same data. Each cache server can run in a different LXC.
 - The package caches are shared directly. The Git cache keeps each runner's own copy and
   puts one copy per repository into the shared directory once a day, so a runner
-  without its own copy doesn't start from scratch.
+  without its own copy doesn't start from scratch. Each copy is written to its own
+  temporary directory first; leftovers of killed copies are removed after a day.
 - All LXCs need the same `docker0` address (Docker's default `172.17.0.1`).
 - Each LXC is done in turn: its runners stop once their job is finished, the mount is
   added (a restart only if Proxmox can't add it to the running LXC), then it is updated.
@@ -133,8 +149,8 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/Quavon-dev/Quavon-Runner
 
 ## Turning caches off
 
-Turn a cache off in `/etc/gha-runners/config.env`, then run `bash /opt/quavon-docker-runners/lxc/setup.sh files`
-(the runners restart):
+Turn a cache off in `/etc/gha-runners/config.env`, then run `bash /opt/quavon-docker-runners/lxc/setup.sh files` and `gha-runners restart`
+(running runners keep the old settings until then; a restart cancels running jobs):
 
 ```text
 LOCAL_ACTIONS_CACHE=0

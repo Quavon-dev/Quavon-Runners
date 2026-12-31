@@ -20,6 +20,8 @@ def summarize(results):
                 continue
             totals.setdefault(job["workload"], {}).setdefault(job["side"], {}).setdefault(kind, []).append(job["total_s"])
             probe = job["probe"]
+            if not probe:
+                continue
             side = hardware.setdefault(job["side"], {"cpu_models": set(), "vcpus": set(), "mem_mb": set(), "cgroup_mem_max": set()})
             side["cpu_models"].add(probe["cpu_model"])
             side["vcpus"].add(probe["gomaxprocs"] or str(probe["nproc"]))
@@ -31,8 +33,8 @@ def summarize(results):
         entry = {side: {kind: stats(values) for kind, values in kinds.items()} for side, kinds in sides.items()}
         entry["speedup"] = {
             kind: round(entry["hosted"][kind]["median_s"] / entry["self-hosted"][kind]["median_s"], 2)
-            for kind in entry["hosted"]
-            if kind in entry["self-hosted"]
+            for kind in entry.get("hosted", {})
+            if kind in entry.get("self-hosted", {})
         }
         workloads[workload] = entry
 

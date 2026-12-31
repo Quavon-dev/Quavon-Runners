@@ -31,12 +31,16 @@ case "${1:-}" in
     sudo mv "$ws/.git" "$store"
     if [[ -n "$shared" ]] && [[ ! -d "$shared" || -n "$(find "$shared" -maxdepth 0 -mmin +1440)" ]]; then
       sudo mkdir -p "${shared%/*}"
-      if sudo cp -a "$store" "${shared}.new.$$"; then
-        sudo rm -rf --one-file-system "$shared"
-        sudo mv "${shared}.new.$$" "$shared"
-        sudo touch "$shared"
+      sudo find "${shared%/*}" -mindepth 1 -maxdepth 1 -name "${shared##*/}.new.*" -mmin +1440 \
+        -exec rm -rf --one-file-system {} +
+      # $$ repeats across containers that share this directory.
+      if tmp="$(sudo mktemp -d "${shared}.new.XXXXXX")"; then
+        if sudo cp -aT "$store" "$tmp"; then
+          sudo rm -rf --one-file-system "$shared"
+          sudo mv -T "$tmp" "$shared" && sudo touch "$shared"
+        fi
+        sudo rm -rf --one-file-system "$tmp"
       fi
-      sudo rm -rf --one-file-system "${shared}.new.$$"
     fi
     ;;
   restore)

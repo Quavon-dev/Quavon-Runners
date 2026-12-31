@@ -1,0 +1,4 @@
+#!/bin/bash
+# The installer's waits (1-19 s) pass quickly; retry counts and longer sleeps stay.
+[[ "$1" =~ ^1?[0-9]$ && "$1" != 0 ]] && set -- 0.1
+exec /bin/sleep "$@"
