@@ -15,6 +15,7 @@ case "$cmd" in
   reboot) touch "$S/rebooted-$1"; sleep 0.2 ;;
   set) [[ "$2" == --mp* ]] && echo "${2#--}: $3" >>"$S/ct-$1.mounts" ;;
   config)
+    flag config-fail && grep -q "systemctl stop" "$S/calls" && exit 1
     st="$(grep -A1 -x -- --rootfs "$S/ct-$1.create" 2>/dev/null | tail -n1)"
     if [[ -z "$st" ]]; then grep -qx "$1" "$S/ids" || exit 2; st="local-lvm:8"; fi
     echo "rootfs: ${st%%:*}:subvol-$1-disk-0,size=${st##*:}G"

@@ -547,6 +547,7 @@ def existing_cts(*ids):
 def case_host_share_cache_then_update():
     reset_host(flags=["busy-once", "mount-after-reboot"])
     existing_cts(124, 128)
+    open("/etc/pve/firewall/124.fw", "w").write("[OPTIONS]\nenable: 1\n\n[IPSET lan_block]\n10.0.0.0/8\n")
     rc, out = host_command("share-cache", "124", "128", SHARED_CACHE_GB=20)
     check(rc == 0, f"exit {rc}\n{out[-2500:]}")
     check("zfs create -o mountpoint=/var/lib/gha-runners-cache" in calls() and "zfs set quota=20G local-lvm/gha-runners-cache" in calls(),
@@ -559,6 +560,7 @@ def case_host_share_cache_then_update():
               < first_call("pct exec", ct, "gha-runners update"), f"CT {ct}: drain, restart, update out of order")
     check(first_call("pct exec 124", "gha-runners update") < first_call("pct exec 128", "systemctl stop"),
           "CT 128 must only be touched after CT 124 is back")
+    check("[IPSET lan_block]\n0.0.0.0/8\n240.0.0.0/4\n10.0.0.0/8" in read("/etc/pve/firewall/124.fw"), "firewall of an existing LXC not updated")
     check("waiting for running jobs to finish (r-124)" in out, "a busy runner must be waited for")
     check("Done: CT 124 128" in out, "no final message")
 
@@ -566,6 +568,65 @@ def case_host_share_cache_then_update():
     rc, out = host_command("share-cache", "124", "128")
     check(rc == 0 and "pct set" not in calls() and "pct reboot" not in calls(), "second share-cache must not mount or restart again")
     check(read("/var/lib/gha-runners-cache/budget-gb").strip() == "20", "an existing budget must be kept")
+
+    # A job owns the shared directory: it plants symlinks and its own budget.
+    budget, victim = "/var/lib/gha-runners-cache/budget-gb", "/tmp/e2e-host-file"
+    for content in ("9999999", None):
+        os.remove(budget)
+        if os.path.exists(victim):
+            os.remove(victim)
+        if content:
+            open(victim, "w").write(content)
+        os.symlink(victim, budget)
+        open(f"{STATE}/calls", "w").close()
+        rc, out = host_command("share-cache", "124", "128")
+        check(rc == 0, f"planted symlink: exit {rc}\n{out[-1500:]}")
+        check(read(victim) == (content or "") and os.path.exists(victim) == bool(content), "host root wrote through a job's symlink")
+        check(not os.path.islink(budget) and read(budget).strip() == "20", "budget not replaced by the host's own")
+        check("zfs set quota=20G" in calls() and "9999999" not in calls(), "a job changed the ZFS quota")
+
+    # Without a dataset the file is read: never through a symlink, and a directory doesn't stop the command.
+    os.remove(f"{STATE}/zfs-mounts")
+    open(victim, "w").write("77")
+    os.remove(budget)
+    os.symlink(victim, budget)
+    rc, out = host_command("share-cache", "124", "128")
+    check(rc == 0 and read(budget).strip() == "30", f"a host file was read through a job's symlink\n{out[-1500:]}")
+    os.remove(budget)
+    os.mkdir(budget)
+    rc, out = host_command("share-cache", "124", "128", SHARED_CACHE_GB=40)
+    check(rc == 0 and read(budget).strip() == "40", f"a planted directory stopped share-cache\n{out[-1500:]}")
+    rc, out = host_command("share-cache", "124", "128")
+    check(rc == 0 and read(budget).strip() == "40", "an existing budget without a dataset must be kept")
+
+
+def case_host_share_cache_unreadable_config():
+    reset_host(flags=["config-fail"])
+    existing_cts(124)
+    rc, out = host_command("share-cache", "124")
+    check(rc != 0 and "Could not read the config of CT 124" in out, f"failure not reported\n{out[-1500:]}")
+    check("pct set" not in calls(), "mounted although the used mount points are unknown")
+    check(first_call("pct exec 124", "gha-runners start") >= 0, "drained runners must be started again")
+
+
+def case_debug_trace_has_no_secrets():
+    reset_host()
+    trace = "/tmp/gha-install.log"
+    open(trace, "w").write(TOKEN)
+    os.chmod(trace, 0o644)
+    c = new_child(DEBUG=1)
+    drive(c, wizard(), until=r"are online")
+    check(finish(c) == 0, "exit")
+    check(os.stat(trace).st_mode & 0o777 == 0o600, "trace readable by others")
+    check("write_ct_firewall" in read(trace) and TOKEN not in read(trace), "trace empty or contains the token")
+    reset_host()
+    r = subprocess.run(["bash", "-c", open(f"{ROOT}/install.sh").read()], cwd="/tmp", capture_output=True, text=True,
+                       timeout=200, env=env(NONINTERACTIVE=1, DEBUG=1, GH_URL=PASTE,
+                                            RUNNER_MODE="ephemeral", GH_PAT=PAT, RUNNER_COUNT=1))
+    check(r.returncode == 0, f"exit {r.returncode}\n{clean(r.stdout + r.stderr)[-1500:]}")
+    check("write_ct_firewall" in read(trace) and PAT not in read(trace) and TOKEN not in read(trace),
+          "trace empty or contains the token or PAT")
+    assert_no_secret_leak()
 
 
 def case_host_update_stops_at_failure():

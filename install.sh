@@ -26,6 +26,7 @@ NONINTERACTIVE="${NONINTERACTIVE:-0}"
 
 # DEBUG=1 writes a full trace to /tmp/gha-install.log (dialogs stay usable).
 if [[ "${DEBUG:-0}" == 1 ]]; then
+  install -m 600 /dev/null /tmp/gha-install.log
   exec {GHA_TRACE_FD}>>/tmp/gha-install.log
   BASH_XTRACEFD=$GHA_TRACE_FD
   set -x
@@ -358,6 +359,7 @@ normalize_csv() { local v="${1//[[:space:]]/}"; v="${v#,}"; echo "${v%,}"; }
 normalize_trim() { local v="$1"; v="${v#"${v%%[![:space:]]*}"}"; echo "${v%"${v##*[![:space:]]}"}"; }
 
 ask_github() {
+  local -; set +x   # keeps the token and PAT out of the DEBUG trace
   local pasted="${GH_URL:-}" url token
   while true; do
     pasted="$(w_input "GitHub > Settings > Actions > Runners > New self-hosted runner.
@@ -480,7 +482,7 @@ shared   : 1 container, ${RUNNER_COUNT} runners sharing Docker, disk and image. 
 separate : ${RUNNER_COUNT} containers, 1 runner each, each with its own firewall and
            limits covering all a job starts. +0.5 GB RAM, +1 image each." "$LAYOUT" \
     shared   "1 LXC with ${RUNNER_COUNT} runners (light jobs, trusted repos)" \
-    separate "${RUNNER_COUNT} LXCs with 1 runner each (Docker builds, heavy/untrusted)")"
+    separate "${RUNNER_COUNT} LXCs with 1 runner each (Docker builds, heavy jobs)")"
 }
 
 runners_per_ct() { [[ "$LAYOUT" == separate ]] && echo 1 || echo "$RUNNER_COUNT"; }
@@ -785,10 +787,10 @@ disable_zfs_sync() {
 # IPv6 is blocked entirely: LAN devices often have *global* IPv6 addresses
 # that no private range covers. Internet access works over IPv4.
 PRIVATE_NETS=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16
-              224.0.0.0/4 ::/1 8000::/1)   # ipset rejects /0: two halves = all IPv6
+              224.0.0.0/4 240.0.0.0/4 0.0.0.0/8 ::/1 8000::/1)   # ipset rejects /0: two halves = all IPv6
 
 is_private_ip() {
-  [[ "$1" =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|169\.254\.|127\.) \
+  [[ "$1" =~ ^(0\.|10\.|22[4-9]\.|2[3-5][0-9]\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|169\.254\.|127\.) \
      || "$1" =~ ^(fc|fd|fe80) ]]
 }
 
@@ -829,7 +831,7 @@ write_ct_firewall() {
     echo "ndp: 1"
     echo "macfilter: 1"
     echo
-    echo "[IPSET lan_block] # private, CGNAT, link-local, multicast"
+    echo "[IPSET lan_block] # private, CGNAT, link-local, multicast, broadcast"
     for net in "${PRIVATE_NETS[@]}"; do echo "$net"; done
     # The Proxmox host itself, even when it has public addresses.
     for net in $(hostname -I); do echo "$net"; done
@@ -847,6 +849,19 @@ write_ct_firewall() {
   } >"$fw"
 }
 
+# Blocked ranges added after the first releases, for LXCs created before.
+update_ct_firewall() {   # update_ct_firewall <ctid>
+  local fw="/etc/pve/firewall/$1.fw" net rules
+  grep -qs '^\[IPSET lan_block\]' "$fw" || return 0
+  rules="$(<"$fw")"
+  for net in 240.0.0.0/4 0.0.0.0/8; do
+    grep -qxF "$net" <<<"$rules" || rules="$(sed "/^\[IPSET lan_block\]/a $net" <<<"$rules")"
+  done
+  [[ "$rules" == "$(<"$fw")" ]] && return 0
+  printf '%s\n' "$rules" >"$fw"
+  msg_ok "CT ${1}: firewall also blocks LAN broadcasts"
+}
+
 setup_firewall() {
   [[ "$NET_ISOLATION" == internet ]] || return 0
   ensure_cluster_firewall
@@ -861,8 +876,8 @@ probe() { ct "$CTID" bash -c 'timeout 4 bash -c "</dev/tcp/$1/$2"' _ "$1" "$2" 2
 wait_firewall_rules() {
   local _
   for _ in $(seq 1 20); do
-    if iptables-save 2>/dev/null | grep -q -- "veth${CTID}i0-OUT" \
-       || nft list ruleset 2>/dev/null | grep -q -- "veth${CTID}i0"; then
+    if grep -q -- "veth${CTID}i0-OUT" <<<"$(iptables-save 2>/dev/null || true)" \
+       || grep -q -- "veth${CTID}i0" <<<"$(nft list ruleset 2>/dev/null || true)"; then
       echo "firewall rules for veth${CTID}i0 are active"
       sleep 2   # let the rest of the ruleset (ipsets) settle
       return 0
@@ -1027,7 +1042,7 @@ wait_network() {
   local _ ip
   for _ in $(seq 1 60); do
     ip="$(ct "$CTID" hostname -I 2>/dev/null | awk '{print $1}')"
-    if [[ -n "$ip" ]] && hostname -I | tr ' ' '\n' | grep -qxF "$ip"; then
+    if [[ -n "$ip" ]] && grep -qxF "$ip" <<<"$(hostname -I | tr ' ' '\n')"; then
       pct stop "$CTID" >/dev/null 2>&1 || true
       CT_IP_CLASH="$ip"
       return 2
@@ -1146,7 +1161,8 @@ Apply the fix and retry?" 1 || die "Docker not working - aborted."
 # Phase 1 (per container): register runners right away - the pair code
 # expires after 1 hour, and building images for several containers takes longer.
 push_bootstrap() {   # uses CTID, CUR_PREFIX
-  local tmp; tmp="$(mktemp)"
+  local - tmp; set +x
+  tmp="$(mktemp)"
   BOOTSTRAP_TMP="$tmp"   # removed by on_exit even if pct push fails
   chmod 600 "$tmp"
   {
@@ -1283,8 +1299,8 @@ wait_online() {   # wait_online <ctid> [only log lines since "YYYY-MM-DD HH:MM:S
   for _ in $(seq 1 45); do
     online=0
     for name in $names; do
-      ct "$id" journalctl -u "gha-runner@${name}" --no-pager "${since[@]}" 2>/dev/null \
-        | grep -q "Listening for Jobs" && online=$((online + 1))
+      grep -q "Listening for Jobs" <<<"$(ct "$id" journalctl -u "gha-runner@${name}" --no-pager "${since[@]}" 2>/dev/null || true)" \
+        && online=$((online + 1))
     done
     if (( online == total )); then msg_ok "Online in GitHub: ${names//$'\n'/, }"; return 0; fi
     sleep 4
@@ -1303,16 +1319,22 @@ SHARED_CACHE_CT=/var/lib/gha-runners/shared
 ct_conf() { pve 20 pct config "$1"; }
 
 prepare_shared_cache() {   # prepare_shared_cache <ctid>...
-  local id priv="" p volid dataset free
+  local id priv="" p volid dataset free budget conf
   for id in "$@"; do
-    ct_conf "$id" | grep -q '^lxc\.idmap' && die "CT ${id} has its own lxc.idmap: a shared cache needs the default ID mapping."
-    p="$(ct_conf "$id" | sed -n 's/^unprivileged: //p')"; p="${p:-0}"
+    conf="$(ct_conf "$id")"
+    grep -q '^lxc\.idmap' <<<"$conf" && die "CT ${id} has its own lxc.idmap: a shared cache needs the default ID mapping."
+    p="$(sed -n 's/^unprivileged: //p' <<<"$conf")"; p="${p:-0}"
     [[ -z "$priv" || "$priv" == "$p" ]] || die "CTs $* mix privileged and unprivileged containers: they can't share a cache."
     priv="$p"
   done
-  SHARED_CACHE_GB="${SHARED_CACHE_GB:-$(cat "${SHARED_CACHE_HOST}/budget-gb" 2>/dev/null || echo 30)}"
-  valid_posint "$SHARED_CACHE_GB" || die "SHARED_CACHE_GB must be a whole number of GB."
   dataset="$(zfs list -H -o name,mountpoint 2>/dev/null | awk -v m="$SHARED_CACHE_HOST" '$2 == m { print $1 }' || true)"
+  # Jobs have root on the shared directory: a budget-gb found there must not raise the ZFS quota.
+  if [[ -z "${SHARED_CACHE_GB:-}" ]]; then
+    if [[ -n "$dataset" ]]; then SHARED_CACHE_GB="$(zfs get -Hp -o value quota "$dataset" | awk '{ print int($1 / 1073741824) }')"
+    elif [[ -f "${SHARED_CACHE_HOST}/budget-gb" ]]; then SHARED_CACHE_GB="$(dd if="${SHARED_CACHE_HOST}/budget-gb" iflag=nofollow,nonblock bs=16 count=1 2>/dev/null | tr -d '\0' || true)"; fi
+    valid_posint "${SHARED_CACHE_GB:-}" || SHARED_CACHE_GB=30
+  fi
+  valid_posint "$SHARED_CACHE_GB" || die "SHARED_CACHE_GB must be a whole number of GB."
   if [[ ! -d "$SHARED_CACHE_HOST" ]]; then
     volid="$(ct_conf "$1" | sed -n 's/^rootfs: \([^,]*\).*/\1/p')"
     if dataset="$(zfs list -H -o name "$(pvesm path "$volid" 2>/dev/null)" 2>/dev/null)" && [[ -n "$dataset" ]]; then
@@ -1328,16 +1350,25 @@ Set SHARED_CACHE_GB lower, or SHARED_CACHE_HOST to a directory on a bigger disk.
     fi
   fi
   [[ -z "$dataset" ]] || run zfs set quota="${SHARED_CACHE_GB}G" "$dataset"
-  echo "$SHARED_CACHE_GB" >"${SHARED_CACHE_HOST}/budget-gb"
+  # mv replaces a symlink a job put there; writing to the path would follow it on the host.
+  budget="$(mktemp)"
+  echo "$SHARED_CACHE_GB" >"$budget"
+  chmod 0644 "$budget"
+  rm -rf --one-file-system "${SHARED_CACHE_HOST}/budget-gb"
+  mv -fT "$budget" "${SHARED_CACHE_HOST}/budget-gb"
   chown "$([[ "$priv" == 1 ]] && echo 100000:100000 || echo 0:0)" "$SHARED_CACHE_HOST"
   chmod 0755 "$SHARED_CACHE_HOST"
   msg_ok "Shared cache: ${SHARED_CACHE_HOST} (${SHARED_CACHE_GB} GB${dataset:+, ZFS ${dataset}})"
 }
 
 attach_shared_cache() {   # attach_shared_cache <ctid>
-  local id="$1" i=0
-  ct_conf "$id" | grep -q "^mp[0-9]*: ${SHARED_CACHE_HOST},mp=${SHARED_CACHE_CT}" && return 0
-  while ct_conf "$id" | grep -q "^mp${i}:"; do i=$((i + 1)); done
+  local id="$1" i=0 conf
+  if ! conf="$(ct_conf "$id")"; then
+    ct "$id" /usr/local/bin/gha-runners start >/dev/null 2>&1 || true
+    die "Could not read the config of CT ${id} (pct config ${id})."
+  fi
+  grep -q "^mp[0-9]*: ${SHARED_CACHE_HOST},mp=${SHARED_CACHE_CT}" <<<"$conf" && return 0
+  while grep -q "^mp${i}:" <<<"$conf"; do i=$((i + 1)); done
   step "Mounting the shared cache in CT ${id}" "Mounted the shared cache in CT ${id} (mp${i})" \
     -- pct set "$id" "--mp${i}" "${SHARED_CACHE_HOST},mp=${SHARED_CACHE_CT}"
 }
@@ -1385,6 +1416,7 @@ host_command() {
   [[ "$cmd" == share-cache ]] && prepare_shared_cache "$@"
   for id in "$@"; do
     printf '\n %sContainer %s%s\n' "$BL" "$id" "$CL"
+    update_ct_firewall "$id"
     drain_ct "$id"
     if [[ "$cmd" == share-cache ]]; then
       attach_shared_cache "$id"
@@ -1586,7 +1618,7 @@ summary() {
   done
   local shared_note=""
   [[ "$LAYOUT" == shared && "$RUNNER_COUNT" -gt 1 ]] \
-    && shared_note="Runners in the same LXC can affect each other - use LAYOUT=separate for heavy or untrusted jobs."
+    && shared_note="Runners in the same LXC can affect each other - use LAYOUT=separate for heavy jobs."
   cat <<SUMMARY
 
 ${GN}${APP} are online: ${RUNNER_COUNT} runner(s) = ${RUNNER_COUNT} job(s) in parallel.${CL}

@@ -9,7 +9,7 @@ echo "== shellcheck"
 shellcheck install.sh lxc/*.sh lxc/gha-runners image/*.sh image/hooks/*.sh image/tools/* image/scripts/*.sh tests/*.sh tests/lxc/host.sh tests/fake-pve/bin/{pct,pvesh,pvesm,pveam,ip,zfs,lsblk}
 echo "ok"
 
-docker run --rm -v "$PWD":/src:ro debian:13 bash -c '
+docker run --rm -v "$PWD":/src:ro -v "$PWD/tests/fake-pve/meminfo":/proc/meminfo:ro debian:13 bash -c '
   set -e
   apt-get update -qq >/dev/null
   apt-get install -y -qq whiptail python3-pexpect git iproute2 procps bsdextrautils ncurses-bin >/dev/null 2>&1
