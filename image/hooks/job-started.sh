@@ -20,8 +20,8 @@ exec 9>"${RUNNER_DIR}/.gha-cleanup.lock"
 flock -w 600 9 || true
 touch "${RUNNER_DIR}/.gha-job-running"
 
-# Leftover containers of earlier jobs; above 80% disk also images, caches and
-# other repositories' workspaces. Keeps this job's directory.
+# Leftover containers of earlier jobs; other repositories' workspaces; above
+# 80% disk also images, then caches if that wasn't enough. Keeps this job's directory.
 keep=""
 [[ "$workspace" == "$work"/*/* ]] && keep="${workspace%/*}"
 /usr/local/bin/gha-cleanup --keep "$keep"

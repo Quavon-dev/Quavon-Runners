@@ -198,6 +198,8 @@ Usage: gha-runners add [options]
   --pat TOKEN         PAT for --ephemeral (repo: "Administration: write",
                       org: "Self-hosted runners: write")
   --no-start          register only, do not start the service
+
+--token, --config and --pat are visible in `ps`; GHA_TOKEN and GHA_PAT in the environment are not.
 EOF
 }
 
@@ -470,7 +472,7 @@ ensure_reserve() {
 cleanup_idle_runners() {
   local name
   for name in $(runner_names); do
-    docker inspect -f '{{.State.Running}}' "gha-${name}" 2>/dev/null | grep -qx true || continue
+    [[ "$(docker inspect -f '{{.State.Running}}' "gha-${name}" 2>/dev/null)" == true ]] || continue
     timeout 900 docker exec "gha-${name}" /usr/local/bin/gha-cleanup --idle 2>&1 | sed "s/^/${name}: /" || true
   done
 }
@@ -549,7 +551,7 @@ cache_root() { if shared_cache; then echo "$SHARED_DIR"; else echo "$STATE_DIR";
 
 shared_budget_mb() {
   local gb
-  gb="$(cat "${SHARED_DIR}/budget-gb" 2>/dev/null || true)"
+  gb="$(timeout 5 head -c 16 "${SHARED_DIR}/budget-gb" 2>/dev/null || true)"
   [[ "$gb" =~ ^[1-9][0-9]{0,5}$ ]] || gb=$SHARED_BUDGET_GB
   echo $(( gb * 1024 ))
 }
@@ -634,13 +636,17 @@ remove_leftover_containers() {
   done
 }
 
-prune_unused() {   # prune_unused [builder age in hours]
-  clear_caches
+prune_docker_data() {   # prune_docker_data [builder age in hours]
   remove_stale_builders "${1:-6}"
   docker container prune --force
   docker image prune --all --force --filter "label!=${IMAGE_LABEL}"
   docker volume prune --force
   docker builder prune --all --force
+}
+
+prune_unused() {   # prune_unused [builder age in hours]
+  clear_caches
+  prune_docker_data "$@"
 }
 
 cmd_prune() {
@@ -662,9 +668,18 @@ cmd_prune() {
   # A runner image replaced by an update is never used again.
   docker image prune --force --filter "label=${IMAGE_LABEL}" >/dev/null
   used="$(disk_used_percent)"
-  if [[ "$all" == 1 ]] || (( used >= PRUNE_AT_PERCENT )); then
-    info "disk ${used}% used: removing all unused images and build cache"
+  if [[ "$all" == 1 ]]; then
+    info "disk ${used}% used: removing all unused images, build cache and caches"
     prune_unused
+  elif (( used >= PRUNE_AT_PERCENT )); then
+    info "disk ${used}% used: removing all unused images and build cache"
+    prune_docker_data
+    used="$(disk_used_percent)"
+    # 10 points of headroom, or caches just below the threshold would cost every job its images.
+    if (( used >= PRUNE_AT_PERCENT - 10 )); then
+      info "disk still ${used}% used: clearing the caches"
+      clear_caches
+    fi
   fi
   trim_shared_caches
 }
@@ -672,7 +687,7 @@ cmd_prune() {
 # Docker 29+ installs default to the containerd image store, which keeps every
 # image twice (compressed and unpacked): ~22 instead of ~13 GB for full-plus.
 storage_is_containerd() {
-  docker info --format '{{.DriverStatus}}' 2>/dev/null | grep -q io.containerd.snapshotter
+  [[ "$(docker info --format '{{.DriverStatus}}' 2>/dev/null)" == *io.containerd.snapshotter* ]]
 }
 
 # Snapshots and content the containerd store left behind; the classic store

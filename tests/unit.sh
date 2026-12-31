@@ -35,7 +35,7 @@ ok "url"                       'valid_url https://github.com/a/b && valid_url ht
 ok "token"                     'valid_token AAAABBBBCCCCDDDDEEEE && ! valid_token "x;rm -rf"'
 t "paste parse"                "$(parse_pair_input './config.sh --url https://github.com/o/r/ --token ABCDEFGHIJKLMNOPQRST')" "https://github.com/o/r ABCDEFGHIJKLMNOPQRST"
 t "ip offset"                  "$(ip_offset 192.168.1.50/24 2)" "192.168.1.52/24"
-ok "private ip"                'is_private_ip 10.1.2.3 && is_private_ip 172.20.0.1 && is_private_ip 100.64.0.1 && ! is_private_ip 1.1.1.1 && ! is_private_ip 172.32.0.1'
+ok "private ip"                'is_private_ip 10.1.2.3 && is_private_ip 172.20.0.1 && is_private_ip 100.64.0.1 && ! is_private_ip 1.1.1.1 && ! is_private_ip 172.32.0.1 && is_private_ip 0.0.0.0 && is_private_ip 224.0.0.1 && is_private_ip 240.0.0.1 && is_private_ip 255.255.255.255 && ! is_private_ip 223.5.5.5 && ! is_private_ip 22.1.1.1'
 
 # sizing
 RUNNER_FLAVOR=standard RUNNER_COUNT=2 LAYOUT=shared RUNNER_CPUS=2 RUNNER_MEM=4096
@@ -60,9 +60,16 @@ write_ct_firewall
 fw="$(cat /etc/pve/firewall/150.fw)"
 ok "fw inbound drop"           '[[ "$fw" == *"policy_in: DROP"* ]]'
 ok "fw ipv6 blocked"           '[[ "$fw" == *"::/1"* && "$fw" == *"8000::/1"* && "$fw" != *"::/0"* ]]'
+ok "fw lan broadcast blocked"  'grep -qx "240.0.0.0/4" <<<"$fw" && grep -qx "0.0.0.0/8" <<<"$fw"'
 ok "fw host ip blocked"        '[[ "$fw" == *"203.0.113.7"* ]]'
 ok "fw exception first"        '[[ "$fw" == *$'"'"'OUT ACCEPT -dest +lan_allow -log nolog\nOUT REJECT'"'"'* ]]'
 unset -f hostname
+sed -i -e '/^240\.0\.0\.0/d' -e '/^0\.0\.0\.0/d' -e '/^100\.64/d' /etc/pve/firewall/150.fw
+update_ct_firewall 150 >/dev/null; fw="$(cat /etc/pve/firewall/150.fw)"; update_ct_firewall 150 >/dev/null
+ok "fw update adds only the new ranges, once" '[[ $(grep -cx -e 240.0.0.0/4 -e 0.0.0.0/8 /etc/pve/firewall/150.fw) == 2 && "$fw" == "$(cat /etc/pve/firewall/150.fw)" && "$fw" != *100.64* ]]'
+ok "fw update keeps the ranges inside lan_block" '[[ "$(sed -n "/^\[IPSET lan_block\]/,/^\[/p" <<<"$fw")" == *"240.0.0.0/4"* ]]'
+printf '[OPTIONS]\nenable: 1\n' >/etc/pve/firewall/151.fw; update_ct_firewall 151
+ok "fw update leaves other rule files alone" '[[ $(wc -l </etc/pve/firewall/151.fw) == 2 ]] && update_ct_firewall 999 && [[ ! -e /etc/pve/firewall/999.fw ]]'
 
 # ---- gha-runners CLI helpers
 sed '$d' "$ROOT/lxc/gha-runners" >/tmp/ghr-lib.sh
@@ -172,6 +179,47 @@ ok "runner patch without cache URL: untouched" 'LC_ALL=C grep -qaP "$(utf16 ACTI
 RUNNER_DIR="$dir" ACTIONS_RESULTS_URL=http://172.17.0.1:29171/ bash "$ROOT/image/tools/gha-patch-runner"
 ok "runner patch renames the variable" 'LC_ALL=C grep -qaP "$(utf16 ACTIONS_RESULTS_ORL)" "$dir/bin/Runner.Worker.dll" && ! LC_ALL=C grep -qaP "$(utf16 ACTIONS_RESULTS_URL)" "$dir/bin/Runner.Worker.dll"'
 t "runner patch keeps the size" "$(stat -c %s "$dir/bin/Runner.Worker.dll")" "43"
+rm -rf "$dir"
+
+# staged eviction: at the threshold the caches go only if Docker data was not enough
+require_root() { :; }; load_config() { :; }; docker() { :; }; info() { :; }
+remove_leftover_containers() { :; }; remove_stale_builders() { :; }; trim_shared_caches() { :; }
+clear_caches() { echo cleared >>"$calls"; }
+disk_used_percent() { local v; read -r v <"$usage"; sed -i 1d "$usage"; echo "$v"; }
+RUNNER_IMAGE=x calls="$(mktemp)" usage="$(mktemp)"
+printf '85\n60\n' >"$usage"; cmd_prune
+ok "prune: Docker data was enough, caches kept" '[[ ! -s $calls ]]'
+printf '85\n78\n' >"$usage"; cmd_prune
+t "prune: little freed, caches cleared" "$(cat "$calls")" "cleared"
+: >"$calls"; echo 60 >"$usage"; cmd_prune --all
+t "prune --all clears the caches" "$(cat "$calls")" "cleared"
+rm "$calls" "$usage"
+unset -f require_root load_config docker info remove_leftover_containers remove_stale_builders trim_shared_caches clear_caches disk_used_percent
+
+# gha-cleanup before a job: the same two steps
+dir="$(mktemp -d)"; mkdir -p "$dir/stub" "$dir/r1/_git"
+printf '#!/bin/sh\nexit 0\n' | tee "$dir/stub/docker" >"$dir/stub/find"
+printf '#!/bin/sh\nexec "$@"\n' >"$dir/stub/sudo"
+printf '#!/bin/sh\ncase "$*" in *pcent*) sed -n 1p "%s/usage"; sed -i 1d "%s/usage" ;; *) echo 1M ;; esac\n' "$dir" "$dir" >"$dir/stub/df"
+chmod +x "$dir"/stub/*
+cleanup() { printf '%s\n' "$@" >"$dir/usage"; HOME="$dir/home" PATH="$dir/stub:$PATH" RUNNER_DIR="$dir/r1" bash "$ROOT/image/tools/gha-cleanup" >/dev/null 2>&1; }
+cleanup 85 60 60; ok "gha-cleanup: Docker data was enough, caches kept" '[[ -d $dir/r1/_git ]]'
+cleanup 85 78 78; ok "gha-cleanup: little freed, caches cleared" '[[ ! -e $dir/r1/_git ]]'
+unset -f cleanup; rm -rf "$dir"
+
+# shared git cache: a killed save leaves nothing behind that a later one promotes
+dir="$(mktemp -d)"; mkdir -p "$dir/stub" "$dir/shared/o/r.git/old" "$dir/shared/o/r.git.new.stale/junk"
+printf '#!/bin/sh\nexec "$@"\n' >"$dir/stub/sudo"; chmod +x "$dir/stub/sudo"
+ws="$dir/r1/_work/r/r"; git init -q "$ws"; git -C "$ws" remote add origin https://github.com/o/r; chmod 750 "$ws/.git"
+touch -d '2 days ago' "$dir/shared/o/r.git" "$dir/shared/o/r.git.new.stale"
+# the old temp name was built from the PID, which the save inherits through exec
+(mkdir "$dir/shared/o/r.git.new.$BASHPID"; touch "$dir/shared/o/r.git.new.$BASHPID/half"
+ touch -d '2 days ago' "$dir/shared/o/r.git.new.$BASHPID"
+ PATH="$dir/stub:$PATH" RUNNER_DIR="$dir/r1" GITHUB_REPOSITORY=o/r GITHUB_WORKSPACE="$ws" GITHUB_SERVER_URL=https://github.com \
+   GHA_GIT_SHARED="$dir/shared" exec bash "$ROOT/image/tools/gha-git-cache" save)
+ok "git cache: clean copy promoted, not nested" '[[ -d $dir/shared/o/r.git/objects && ! -e $dir/shared/o/r.git/half && ! -e $dir/shared/o/r.git/old && ! -e $dir/shared/o/r.git/.git ]]'
+t "git cache: no temp or leftover directory left" "$(find "$dir/shared/o" -name 'r.git.new.*' | wc -l)" "0"
+t "git cache: mode of the store kept" "$(stat -c '%a %u' "$dir/shared/o/r.git")" "750 0"
 rm -rf "$dir"
 
 echo "unit: ${pass} passed$([[ $fail == 1 ]] && echo ', FAILURES above')"

@@ -8,8 +8,9 @@
 #
 # Always removes containers earlier jobs left behind and workspaces of other
 # repositories. Above the threshold also unused Docker images, volumes, build
-# cache and buildx builders, /tmp and the package caches in $HOME (npm, pip,
-# Go, Cargo, Gradle, Maven, NuGet ...); when idle also downloaded actions.
+# cache and buildx builders; if the disk is then still over 70% full, or with --force or
+# --idle, /tmp and the package caches in $HOME (npm, pip, Go, Cargo, Gradle,
+# Maven, NuGet ...) too. When idle also downloaded actions.
 # Never the runner image and never DIR, the workspace of the job that is starting.
 set -uo pipefail
 
@@ -119,6 +120,6 @@ used="$(used_percent)"
 before="$(free_mb)"
 echo "gha-cleanup: disk ${used}% used, freeing space"
 prune_docker
-clean_caches
+if [[ "$mode" != auto ]] || (( $(used_percent) >= CLEANUP_AT_PERCENT - 10 )); then clean_caches; fi
 echo "gha-cleanup: freed $(( $(free_mb) - before )) MB, disk now $(used_percent)% used"
 exit 0
