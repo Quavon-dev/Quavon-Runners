@@ -12,3 +12,5 @@ fi
 add_apt_repo microsoft-prod https://packages.microsoft.com/keys/microsoft.asc \
   "https://packages.microsoft.com/ubuntu/${VERSION_ID}/prod ${VERSION_CODENAME} main"
 apt_install powershell
+# Jobs add this repository themselves; a second entry with another key breaks apt-get update.
+rm /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/keyrings/microsoft-prod.gpg
