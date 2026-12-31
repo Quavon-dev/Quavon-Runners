@@ -52,4 +52,5 @@ rm -f .env .path
 ./env.sh >/dev/null
 /usr/local/bin/gha-patch-runner
 
-exec ./run.sh
+# run.sh forwards SIGTERM to the listener only with this set.
+RUNNER_MANUALLY_TRAP_SIG=1 exec ./run.sh

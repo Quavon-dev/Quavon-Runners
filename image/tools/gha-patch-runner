@@ -5,11 +5,18 @@
 # every job. Renaming that UTF-16 string in Runner.Worker.dll makes it write
 # ACTIONS_RESULTS_ORL instead, so the value from the container stays. A runner
 # self-update restores the stock binary; the job-completed hook patches again.
+# Without ACTIONS_RESULTS_URL the rename is undone; GitHub's own https address,
+# which a job can export into the hook's environment, changes nothing.
 set -uo pipefail
 
-[[ -n "${ACTIONS_RESULTS_URL:-}" && -n "${RUNNER_DIR:-}" ]] || exit 0
+[[ -n "${RUNNER_DIR:-}" ]] || exit 0
 dll="${RUNNER_DIR}/bin/Runner.Worker.dll"
 [[ -f "$dll" ]] || exit 0
 # shellcheck disable=SC2001
 utf16() { sed 's/./&\\x00/g' <<<"$1"; }
-LC_ALL=C sed -i --follow-symlinks "s/$(utf16 ACTIONS_RESULTS_URL)/$(utf16 ACTIONS_RESULTS_ORL)/g" "$dll"
+case "${ACTIONS_RESULTS_URL:-}" in
+  http://*) from=ACTIONS_RESULTS_URL to=ACTIONS_RESULTS_ORL ;;
+  "") from=ACTIONS_RESULTS_ORL to=ACTIONS_RESULTS_URL ;;
+  *) exit 0 ;;
+esac
+LC_ALL=C sed -i --follow-symlinks "s/$(utf16 "$from")/$(utf16 "$to")/g" "$dll"

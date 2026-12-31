@@ -69,7 +69,8 @@ fi
 mirrors="$(/usr/local/bin/gha-runners _registry_mirrors)"
 [[ -n "$mirrors" ]] && cache+=(-e "GHA_REGISTRY_MIRRORS=${mirrors}")
 # With a cache shared by several LXCs (install.sh share-cache) the package and
-# Git caches live there too; jobs must not wipe them for a full local disk.
+# Git caches live there too. Jobs must not wipe package caches that other
+# runners, here or in another LXC, are using.
 cache_root=/var/lib/gha-runners shared=/var/lib/gha-runners/shared
 mountpoint -q "$shared" && cache_root="$shared"
 [[ "${SHARED_DOCKER:-0}" == 1 ]] && cache+=(-e GHA_SHARED_DOCKER=1)
@@ -82,7 +83,8 @@ fi
 if [[ "${SHARED_PACKAGE_CACHE:-1}" != 0 ]]; then
   pkg="$cache_root/package-cache" home=/home/runner
   install -d -o 1001 -g 1001 "$pkg" "$pkg/cache" "$pkg/npm" "$pkg/toolcache"
-  [[ "$cache_root" == "$shared" ]] && cache+=(-e GHA_SHARED_CACHE=1)
+  runners=("${CONF_DIR}"/runners/*.env)
+  [[ "$cache_root" == "$shared" || ${#runners[@]} -gt 1 ]] && cache+=(-e GHA_SHARED_CACHE=1)
   cache+=(-v "$pkg/cache:$home/.cache" -v "$pkg/npm:$home/.npm" -v "$pkg/toolcache:/opt/hostedtoolcache"
           -e "GOMODCACHE=$home/.cache/go-mod" -e GOFLAGS=-modcacherw -e "NUGET_PACKAGES=$home/.cache/nuget-packages"
           -e "npm_config_store_dir=$home/.cache/pnpm-store" -e "BUN_INSTALL_CACHE_DIR=$home/.cache/bun")
@@ -111,7 +113,7 @@ stale_name_recovery() {
   echo "$count" >"$count_file"
   (( count >= 5 )) || return 0
   busy="$(find /srv/gha-runners -mindepth 2 -maxdepth 2 -name .gha-job-running 2>/dev/null | head -1)"
-  if [[ -n "$busy" ]]; then
+  if [[ -n "$busy" ]] || pgrep -f '^/srv/gha-runners/[^/]*/bin[^/]*/Runner[.]Worker' >/dev/null; then
     echo "Docker still holds the name gha-${name}; waiting for running jobs before restarting Docker" >&2
     return 0
   fi

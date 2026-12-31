@@ -107,7 +107,8 @@ if [[ "$mode" == idle ]]; then
   # The job-started hook holds this lock while it marks the runner busy.
   exec 9>"${RUNNER_DIR}/.gha-cleanup.lock"
   flock -n 9 || { echo "gha-cleanup: a job is starting, skipped"; exit 0; }
-  [[ -e "$job_marker" ]] && { echo "gha-cleanup: a job is running, skipped"; exit 0; }
+  # The mark appears only with the job-started hook, after the runner has filled _work.
+  { [[ -e "$job_marker" ]] || pgrep -f "^${RUNNER_DIR}/bin[^/]*/Runner[.]Worker" >/dev/null; } && { echo "gha-cleanup: a job is running, skipped"; exit 0; }
 fi
 
 # Other repositories' workspaces are wiped before their next job anyway, so

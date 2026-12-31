@@ -57,11 +57,13 @@ the runners and the cleanup still have room to work when a job fills everything 
   80% disk it also removes unused Docker images, volumes and build cache and buildx
   builders of cancelled jobs. Only if the disk is still over 70% full after that, it clears
   `/tmp`, the Git cache and the package caches in the runner's home (npm, pip, Go, Cargo,
-  Gradle, Maven, NuGet, bun, pnpm). The runner image and the starting job's workspace are
+  Gradle, Maven, NuGet, bun, pnpm). Package caches shared by several runners are left to
+  the hourly cleanup. The runner image and the starting job's workspace are
   kept.
 - **Every hour**, `gha-runners prune` works in the same two steps on the LXC: unused
   Docker data first, the [caches](caching.md) only if the disk is still over 70% full.
-  `prune --all` removes both.
+  While a runner of the LXC has a job, it waits until the disk is 90% full and then keeps
+  the tool cache. `prune --all` always runs both steps.
 - **When the disk is full** (less than 1 GB free), the disk guard
   (`gha-runners-diskguard.service`, checks every 15 seconds) deletes the reserve and
   the workspaces of idle runners, restarts Docker if the full disk took it down,

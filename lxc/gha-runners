@@ -15,6 +15,7 @@ RUNNER_UID=1001
 NAME_RE='^[A-Za-z0-9._-]{1,64}$'
 IMAGE_LABEL=com.quavon.gha-runner
 PRUNE_AT_PERCENT=80
+PRUNE_BUSY_AT_PERCENT=90
 # Disk guard: a reserve file keeps part of the disk away from jobs, so a full
 # disk can always be cleaned up. DISK_RESERVE_PERCENT in config.env (0 = off).
 RESERVE_FILE=/var/lib/gha-runners/disk-reserve
@@ -67,6 +68,20 @@ free_slot_dir() {
   local n=1
   while [[ -e "${RUNNERS_ROOT}/r${n}" ]] || grep -qsx "RUNNER_DIR=${RUNNERS_ROOT}/r${n}" "${RUNNERS_CONF}"/*.env; do n=$((n + 1)); done
   echo "${RUNNERS_ROOT}/r${n}"
+}
+
+any_job_running() {
+  local name
+  for name in $(runner_names); do
+    if systemctl is-active --quiet "gha-runner@${name}.service" && job_running "$(env_get "$name" RUNNER_DIR)"; then return 0; fi
+  done
+  return 1
+}
+
+# The busy mark appears only with the job-started hook, after the runner has
+# already filled _work; bin is bin.<version> after a self-update.
+job_running() {   # job_running <runner dir>
+  [[ -e "$1/.gha-job-running" ]] || pgrep -f "^$1/bin[^/]*/Runner[.]Worker" >/dev/null
 }
 
 require_runner() {
@@ -335,12 +350,12 @@ cmd_list() {
 # Applies a systemctl verb to one runner or all.
 cmd_service() {
   require_root
-  local verb="$1" target="${2:-all}" name
-  if [[ "$target" == all ]]; then
-    for name in $(runner_names); do systemctl "$verb" "gha-runner@${name}.service"; done
-  else
-    require_runner "$target"; systemctl "$verb" "gha-runner@${target}.service"
-  fi
+  local verb="$1" target="${2:-all}" name names
+  if [[ "$target" == all ]]; then names="$(runner_names)"; else require_runner "$target"; names="$target"; fi
+  for name in $names; do
+    [[ "$verb" == stop ]] || systemctl enable --quiet "gha-runner@${name}.service"
+    systemctl "$verb" "gha-runner@${name}.service"
+  done
   ok "${verb}: ${target}"
 }
 
@@ -480,13 +495,18 @@ cleanup_idle_runners() {
 # Workspaces of runners between jobs, removed without Docker: on a full disk
 # Docker itself may be down. Same lock and busy mark as gha-cleanup.
 clean_idle_workspaces() {
-  local dir ws
+  local dir ws lock
   for dir in "$RUNNERS_ROOT"/*/; do
-    [[ -d "${dir}_work" && ! -e "${dir}.gha-job-running" ]] || continue
+    dir="${dir%/}"
+    if [[ ! -d "$dir/_work" ]] || job_running "$dir"; then continue; fi
     (
-      exec 9>"${dir}.gha-cleanup.lock"
+      # The job-started hook, running as the runner user, must be able to open it.
+      lock="$dir/.gha-cleanup.lock"
+      [[ -e "$lock" ]] || install -o "$RUNNER_UID" -g "$RUNNER_UID" -m 0644 /dev/null "$lock"
+      chown -h "$RUNNER_UID:$RUNNER_UID" "$lock"
+      exec 9>>"$lock"
       flock -n 9 || exit 0
-      for ws in "${dir}_work"/*; do
+      for ws in "$dir/_work"/*; do
         [[ -d "$ws" && "${ws##*/}" != _* ]] && rm -rf --one-file-system "$ws"
       done
       exit 0
@@ -585,7 +605,7 @@ bridge_ip() { ip -4 -o addr show docker0 2>/dev/null | awk '{ sub("/.*", "", $4)
 # services restart at once, before the image prune could remove their images.
 # Shared caches live on their own disk and are trimmed by trim_shared_caches.
 clear_caches() {
-  local svc
+  local svc keep=()
   rm -rf --one-file-system "$RUNNERS_ROOT"/*/_git
   shared_cache && return 0
   for svc in $CACHE_SERVICES; do
@@ -594,7 +614,9 @@ clear_caches() {
     rm -rf --one-file-system "${STATE_DIR:?}/${svc}-cache"
     if cache_enabled "$svc"; then systemctl start "gha-runners-cache@${svc}.service" 2>/dev/null || true; fi
   done
-  find "${STATE_DIR}/package-cache" -mindepth 2 -maxdepth 2 -exec rm -rf --one-file-system {} + 2>/dev/null || true
+  # Running jobs execute from the tool cache; the other caches are only downloads.
+  if any_job_running; then keep=(! -path "${STATE_DIR}/package-cache/toolcache/*"); fi
+  find "${STATE_DIR}/package-cache" -mindepth 2 -maxdepth 2 "${keep[@]}" -exec rm -rf --one-file-system {} + 2>/dev/null || true
 }
 
 # Keeps the shared caches within the budget the host set. The actions cache
@@ -604,10 +626,13 @@ clear_caches() {
 trim_shared_caches() {
   shared_cache || return 0
   local used budget svc
-  used="$(du -sm "$SHARED_DIR" 2>/dev/null | cut -f1)" budget="$(shared_budget_mb)"
+  # du fails on the disk image's lost+found, which belongs to the host's root.
+  used="$(du -sm "$SHARED_DIR" 2>/dev/null | cut -f1 || true)" budget="$(shared_budget_mb)"
   (( ${used:-0} >= budget * PRUNE_AT_PERCENT / 100 )) || return 0
   info "shared caches use ${used} of ${budget} MB: clearing the package, Git, apt and mirror caches"
-  find "${SHARED_DIR}/package-cache" -mindepth 2 -maxdepth 2 -exec rm -rf --one-file-system {} + 2>/dev/null || true
+  # Jobs of other LXCs are not visible here, so the tool cache goes only if this is not enough.
+  find "${SHARED_DIR}/package-cache" -mindepth 2 -maxdepth 2 ! -path "${SHARED_DIR}/package-cache/toolcache/*" \
+    -exec rm -rf --one-file-system {} + 2>/dev/null || true
   find "${SHARED_DIR}/git" -mindepth 1 -maxdepth 1 -exec rm -rf --one-file-system {} + 2>/dev/null || true
   for svc in $CACHE_SERVICES; do
     [[ "$svc" == actions ]] && continue
@@ -618,6 +643,10 @@ trim_shared_caches() {
     rm -rf --one-file-system "${SHARED_DIR:?}/${svc}-cache.old"
     systemctl start "gha-runners-cache@${svc}.service"
   done
+  used="$(du -sm "$SHARED_DIR" 2>/dev/null | cut -f1 || true)"
+  (( ${used:-0} >= budget * PRUNE_AT_PERCENT / 100 )) || return 0
+  info "shared caches still use ${used} of ${budget} MB: clearing the tool cache"
+  find "${SHARED_DIR}/package-cache/toolcache" -mindepth 1 -maxdepth 1 -exec rm -rf --one-file-system {} + 2>/dev/null || true
 }
 
 # Containers jobs started and never stopped (kind clusters, docker run -d
@@ -672,13 +701,17 @@ cmd_prune() {
     info "disk ${used}% used: removing all unused images, build cache and caches"
     prune_unused
   elif (( used >= PRUNE_AT_PERCENT )); then
-    info "disk ${used}% used: removing all unused images and build cache"
-    prune_docker_data
-    used="$(disk_used_percent)"
-    # 10 points of headroom, or caches just below the threshold would cost every job its images.
-    if (( used >= PRUNE_AT_PERCENT - 10 )); then
-      info "disk still ${used}% used: clearing the caches"
-      clear_caches
+    if (( used < PRUNE_BUSY_AT_PERCENT )) && any_job_running; then
+      info "disk ${used}% used: a job is running, keeping images and caches"
+    else
+      info "disk ${used}% used: removing all unused images and build cache"
+      prune_docker_data
+      used="$(disk_used_percent)"
+      # 10 points of headroom, or caches just below the threshold would cost every job its images.
+      if (( used >= PRUNE_AT_PERCENT - 10 )); then
+        info "disk still ${used}% used: clearing the caches"
+        clear_caches
+      fi
     fi
   fi
   trim_shared_caches
@@ -722,6 +755,7 @@ cmd_migrate_storage() {
     [[ "$(ask "Runners stay offline until the build is done. Continue? (y/N)" n)" =~ ^[Yy] ]] || die "aborted"
   fi
   cmd_service stop all
+  trap 'cmd_service start all' EXIT
   info "Deleting the images of the containerd store"
   # Best effort: a container whose removal is already in progress, or an
   # image still in use, must not stop the switch half way.
@@ -737,6 +771,7 @@ cmd_migrate_storage() {
   ok "Docker now uses the classic image store: $(df -h --output=avail / | tail -1 | tr -d ' ') free"
   cmd_build
   cmd_service start all
+  trap - EXIT
 }
 
 cgroup_dir() {
@@ -1015,7 +1050,17 @@ cmd_update() {
     [[ "$(ask "Restarting runners cancels running jobs. Continue? (y/N)" n)" =~ ^[Yy] ]] || die "aborted"
   fi
   info "Updating ${REPO_DIR}"
-  git -C "$REPO_DIR" pull --ff-only
+  if git -C "$REPO_DIR" symbolic-ref -q HEAD >/dev/null || ! git -C "$REPO_DIR" describe --tags --exact-match >/dev/null 2>&1; then
+    git -C "$REPO_DIR" pull --ff-only
+  else
+    # A clone of a release tag is detached: pull would never move it.
+    local tag
+    tag="$(git -C "$REPO_DIR" ls-remote --tags --refs --sort=-v:refname origin 'v*' | sed -n 's|.*refs/tags/\(v[0-9.]*\)$|\1|p' | sed -n 1p)"
+    [[ -n "$tag" ]] || die "no release tag found"
+    git -C "$REPO_DIR" fetch --depth 1 origin "+refs/tags/${tag}:refs/tags/${tag}"
+    git -C "$REPO_DIR" checkout -q --detach "$tag"
+    info "now on release ${tag}"
+  fi
   bash "${REPO_DIR}/lxc/setup.sh" files
   # Continue in the CLI just installed, so this update already runs new code.
   exec /usr/local/bin/gha-runners _update_image
@@ -1026,7 +1071,7 @@ migrate_runner_dirs() {
   for name in $(runner_names); do
     dir="$(env_get "$name" RUNNER_DIR)"
     if is_slot_dir "$dir" || [[ ! -d "$dir" ]]; then continue; fi
-    if [[ -e "${dir}/.gha-job-running" ]] && systemctl is-active --quiet "gha-runner@${name}.service"; then
+    if job_running "$dir" && systemctl is-active --quiet "gha-runner@${name}.service"; then
       warn "runner '${name}' is running a job: stays in ${dir} until the next update"
       continue
     fi
@@ -1051,14 +1096,20 @@ cmd_update_image() {
     cmd_migrate_storage --yes
     return
   fi
-  if (( $(disk_free_mb) < ($(image_gb "$RUNNER_FLAVOR") + 2) * 1024 )); then
-    info "No room for a second image next to the current one: runners stop until the new one is ready"
-    cmd_service stop all
-    docker image rm "$RUNNER_IMAGE" >/dev/null 2>&1 || true
+  local need=$(( ($(image_gb "$RUNNER_FLAVOR") + 2) * 1024 ))
+  if (( $(disk_free_mb) < need )); then
+    [[ "${SHARED_DOCKER:-0}" == 1 ]] || prune_docker_data
+    if (( $(disk_free_mb) < need )); then
+      info "No room for a second image next to the current one: runners stop until the new one is ready"
+      cmd_service stop all
+      trap 'cmd_service start all' EXIT
+      docker image rm "$RUNNER_IMAGE" >/dev/null 2>&1 || true
+    fi
   fi
   cmd_build
   migrate_runner_dirs
   cmd_service restart all
+  trap - EXIT
   docker image prune --force --filter "label=${IMAGE_LABEL}" >/dev/null
 }
 

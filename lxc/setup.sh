@@ -23,7 +23,7 @@ die() { printf '\e[31mERROR:\e[0m %s\n' "$*" >&2; exit 1; }
 setup_docker() {
   log "Installing Docker Engine"
   apt-get update -qq
-  apt-get install -y --no-install-recommends ca-certificates curl gnupg jq git sudo socat
+  apt-get install -y --no-install-recommends ca-certificates curl gnupg jq git sudo socat procps
   . /etc/os-release
   install -m 0755 -d /etc/apt/keyrings
   curl -fsSL "https://download.docker.com/linux/${ID}/gpg" | gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
