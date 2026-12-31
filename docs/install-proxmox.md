@@ -238,6 +238,7 @@ Other variables: `LAYOUT=shared|separate`, `SIZE=custom` with `RUNNER_CPUS` / `R
 (override the totals), `NET_ISOLATION=internet|lan`, `DNS_SERVERS`, `LAN_ALLOW=10.0.0.5,10.0.10.0/24`,
 `RUNNER_MODE=ephemeral` with `GH_PAT`, `RUNNER_PREFIX`, `RUNNER_GROUP`,
 `SHARED_CACHE_GB` / `SHARED_CACHE_HOST` (shared cache of the `separate` layout), `CT_HOSTNAME`, `SWAP`, `CPU_UNITS` (CPU priority, 1-10000, default 50), `ZFS_SYNC=disabled|standard`, `BRIDGE`, `NET_IP` / `NET_GW`, `VLAN`, `SSH_KEYS`, `UNPRIVILEGED`,
+`ROOT_STORAGE` / `TMPL_STORAGE` (Proxmox storages for the disk and the template), `APPARMOR_UNCONFINED=1` (see [Security](security.md)),
 `REPO_URL` / `REPO_BRANCH` (forks, see [Forking](forking.md)).
 
 For a private fork, clone it on the Proxmox host and run `./install.sh`. The local

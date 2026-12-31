@@ -49,6 +49,9 @@ FANCY=0; [[ -t 1 && "$VERBOSE" != 1 ]] && FANCY=1
 exec {TTY_OUT}>&1 {TTY_ERR}>&2
 to_terminal() { exec 1>&"$TTY_OUT" 2>&"$TTY_ERR"; }
 
+# Jobs have root in the containers: their output must not control root's terminal.
+plain() { LC_ALL=C sed -uE 's/\x1b\[[0-9;]*m//g; s/[\x00-\x08\x0b-\x1f\x7f]//g; :a; s/\xc2[\x80-\x9f]//; ta'; }
+
 fmt_elapsed() { printf '%d:%02d' $(($1 / 60)) $(($1 % 60)); }
 
 spinner_stop() {
@@ -76,7 +79,7 @@ msg_info() {
       sub=""
       if [[ -n "$pattern" && -f "$LOG_FILE" ]]; then
         sub="$(tail -n 300 "$LOG_FILE" 2>/dev/null | grep -E "$pattern" | tail -n1 \
-          | sed -E "s/$pattern//; s/\x1b\[[0-9;]*m//g; s/^[[:space:]]+//")"
+          | sed -E "s/$pattern//; s/^[[:space:]]+//" | plain)"
       fi
       line=" ${frames[i++ % 10]} ${text}${sub:+ - ${sub}}"
       el="($(fmt_elapsed $((SECONDS - start))))"
@@ -102,7 +105,7 @@ die()       { msg_error "$*"; exit 1; }
 show_log_tail() {
   [[ "$VERBOSE" == 1 || ! -s "$LOG_FILE" ]] && return 0
   printf '\n%s--- output of the failed step (full log: %s) ---%s\n' "$DIM" "$LOG_FILE" "$CL" >&2
-  tail -n +"$((STEP_LOG_LINE + 1))" "$LOG_FILE" | tail -n 25 | sed 's/^/   /' >&2
+  tail -n +"$((STEP_LOG_LINE + 1))" "$LOG_FILE" | tail -n 25 | plain | sed 's/^/   /' >&2
   printf '%s---%s\n\n' "$DIM" "$CL" >&2
 }
 
@@ -112,7 +115,7 @@ run() {
   STEP_LOG_LINE="$(wc -l <"$LOG_FILE")"
   # trap '' HUP: steps (a 40-minute image build) survive a dropped session
   if [[ "$VERBOSE" == 1 ]]; then
-    ( trap '' HUP; "$@" ) </dev/null 2>&1 | tee -a "$LOG_FILE"
+    ( trap '' HUP; "$@" ) </dev/null 2>&1 | tee -a "$LOG_FILE" | plain
   else
     ( trap '' HUP; "$@" ) </dev/null >>"$LOG_FILE" 2>&1
   fi
@@ -197,6 +200,7 @@ ${hint}" 16
 CREATED_CTS=()
 REGISTERED_RUNNERS=()
 BOOTSTRAP_TMP=""
+DRAINED_CT=""   # its runners are stopped for an update
 on_error() {
   local rc=$?
   [[ "$rc" == 130 ]] && return 0
@@ -214,9 +218,13 @@ on_exit() {
   trap - EXIT ERR INT TERM HUP
   to_terminal
   spinner_stop
-  [[ "$FANCY" == 1 ]] && tput cnorm 2>/dev/null
+  [[ "$FANCY" == 1 ]] && { tput cnorm 2>/dev/null || true; }
   [[ "$rc" != 0 && "$rc" != 130 && -s "$LOG_FILE" ]] && msg_warn "Full log: ${LOG_FILE}"
   [[ -n "$BOOTSTRAP_TMP" ]] && rm -f "$BOOTSTRAP_TMP"
+  if [[ -n "$DRAINED_CT" ]]; then
+    msg_warn "Starting the runners of CT ${DRAINED_CT} again"
+    ct "$DRAINED_CT" /usr/local/bin/gha-runners start >/dev/null 2>&1 || msg_warn "That failed. Run: pct exec ${DRAINED_CT} -- /usr/local/bin/gha-runners start"
+  fi
   if [[ "$rc" != 0 && ${#CREATED_CTS[@]} -gt 0 ]]; then
     if w_yesno "Installation failed.\n\nDestroy the container(s) created by this run: ${CREATED_CTS[*]}?" 0; then
       local id
@@ -358,6 +366,17 @@ normalize_labels() {
 normalize_csv() { local v="${1//[[:space:]]/}"; v="${v#,}"; echo "${v%,}"; }
 normalize_trim() { local v="$1"; v="${v#"${v%%[![:space:]]*}"}"; echo "${v%"${v##*[![:space:]]}"}"; }
 
+ask_token() {   # ask_token <reason>
+  local -; set +x
+  while true; do
+    GH_TOKEN="$(w_secret "$1Registration token (pair code) shown by GitHub after --token.
+It is valid for 1 hour." "")" || exit 130
+    GH_TOKEN="$(normalize_trim "$GH_TOKEN")"
+    valid_token "$GH_TOKEN" && return 0
+    w_msg "That doesn't look like a registration token (letters and digits only, 16+ characters)."
+  done
+}
+
 ask_github() {
   local -; set +x   # keeps the token and PAT out of the DEBUG trace
   local pasted="${GH_URL:-}" url token
@@ -396,13 +415,11 @@ or org 'Self-hosted runners: write'." "")" || exit 130
       [[ -n "$GH_PAT" ]] || { [[ "$NONINTERACTIVE" == 1 ]] && die "Ephemeral mode requires GH_PAT."; w_msg "Ephemeral mode needs a PAT."; }
     done
   else
-    while ! valid_token "${GH_TOKEN:-}"; do
+    if ! valid_token "${GH_TOKEN:-}"; then
       [[ "$NONINTERACTIVE" == 1 ]] && die "Registration token (GH_TOKEN) missing or invalid."
       [[ -n "${GH_TOKEN:-}" ]] && w_msg "That doesn't look like a registration token (letters and digits only, 16+ characters)."
-      GH_TOKEN="$(w_secret "Registration token (pair code) shown by GitHub after --token.
-It is valid for 1 hour." "")" || exit 130
-      GH_TOKEN="$(normalize_trim "$GH_TOKEN")"
-    done
+      ask_token ""
+    fi
   fi
 }
 
@@ -428,6 +445,7 @@ defaults() {
   CTID="${CTID:-$(next_id)}"
   CT_HOSTNAME="${CT_HOSTNAME:-gha-runners}"
   RUNNER_FLAVOR="${RUNNER_FLAVOR:-standard}"
+  [[ "$RUNNER_FLAVOR" =~ ^(standard|full|full-plus)$ ]] || die "RUNNER_FLAVOR must be standard|full|full-plus"
   RUNNER_COUNT="${RUNNER_COUNT:-2}"
   LAYOUT="${LAYOUT:-shared}"
   RUNNER_LABELS="${RUNNER_LABELS:-docker}"
@@ -582,8 +600,8 @@ ask_settings() {
     RUNNER_GROUP="$(w_ask "Runner group (empty = Default)" "$RUNNER_GROUP" valid_any "" normalize_trim)"
   fi
 
-  ROOT_STORAGE="$(pick_storage rootdir "the container disk")"
-  TMPL_STORAGE="$(pick_storage vztmpl "container templates")"
+  ROOT_STORAGE="${ROOT_STORAGE:-$(pick_storage rootdir "the container disk")}"
+  TMPL_STORAGE="${TMPL_STORAGE:-$(pick_storage vztmpl "container templates")}"
 
   plan_containers
   validate_settings
@@ -613,12 +631,14 @@ plan_containers() {
       PLAN_PREFIXES+=("$RUNNER_PREFIX")
     fi
     if [[ "$NET_IP" == dhcp ]]; then PLAN_IPS+=(dhcp); else PLAN_IPS+=("$(ip_offset "$NET_IP" "$i")"); fi
+    [[ "${PLAN_IPS[$i]%/*}" != "$NET_GW" ]] || die "Container $((i + 1)) would get the gateway's address ${NET_GW}: choose another static IP."
   done
 }
 
 # Final gate, also covers values passed via environment in NONINTERACTIVE mode.
 validate_settings() {
   valid_url "$GH_URL" || die "Invalid GitHub URL: $GH_URL"
+  valid_ctid "$CTID" || die "Container ID ${CTID} is invalid or already in use"
   valid_name "$CT_HOSTNAME" || die "Invalid hostname: $CT_HOSTNAME"
   valid_name "$RUNNER_PREFIX" || die "Invalid runner name: $RUNNER_PREFIX"
   local n
@@ -637,6 +657,9 @@ validate_settings() {
   valid_vlan "$VLAN" || die "Invalid VLAN tag: $VLAN"
   valid_sshkey "$SSH_KEYS" || die "SSH key file not found: $SSH_KEYS"
   valid_bridge "$BRIDGE" || die "Bridge $BRIDGE does not exist"
+  if [[ "$LAYOUT" == separate && ! -d "$SHARED_CACHE_HOST" && "$(root_storage_type)" != zfspool ]]; then
+    check_cache_space "${SHARED_CACHE_GB:-30}"
+  fi
 
   local total_ram=$(( RAM * $(ct_count) ))
   if (( total_ram > $(host_ram_mb) )); then
@@ -701,9 +724,19 @@ Continue?" "$whiptail_height" 78 >&2 || exit_cancel
 # /usr/local/bin in PATH (-> "gha-runners: command not found").
 CT_ENV=(env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
         LANG=C.UTF-8 LC_ALL=C.UTF-8 LANGUAGE= DEBIAN_FRONTEND=noninteractive)
+ct_runners() {   # fails if the container can't be asked: that is not "no runners"
+  local names
+  names="$(ct "$1" bash -c 'ls /etc/gha-runners/runners/ | sed -n "s/\.env$//p"' 2>>"$LOG_FILE")" || return 1
+  grep -xE '[A-Za-z0-9._-]{1,64}' <<<"$names" || true
+}
 ct() {   # ct <ctid|local> <cmd...>
-  local id="$1" via=(); shift
-  [[ "$id" == local ]] || via=(pct exec "$id" --)
+  local id="$1" via=() v; shift
+  if [[ "$id" != local ]]; then
+    # Jobs have root in there: only these variables of the host's environment go in.
+    via=(env -i "PATH=$PATH" HOME=/root)
+    for v in {http,https,no}_proxy {HTTP,HTTPS,NO}_PROXY PREBUILT_IMAGE RUNNER_VERSION; do [[ -v "$v" ]] && via+=("$v=${!v}"); done
+    via+=(pct exec "$id" --)
+  fi
   ( trap '' HUP; "${via[@]}" "${CT_ENV[@]}" "$@" )
 }
 
@@ -761,16 +794,24 @@ GitHub: ${GH_URL}
   # Fixed public resolvers: a DHCP-provided LAN resolver would be blocked anyway.
   [[ "$NET_ISOLATION" == internet ]] && args+=(--nameserver "$DNS_SERVERS")
 
+  # Someone else's guest must never reach the "destroy" offer.
+  id_free "$CTID" || die "Container ID ${CTID} was taken in the meantime. Run the installer again."
   CREATED_CTS+=("$CTID")   # first: a half-finished create still gets cleaned up
-  step "Creating LXC container ${CTID}" \
-    "Created LXC ${CTID} (${CUR_HOSTNAME}: ${CORES} cores, ${RAM} MB, ${DISK} GB)" \
-    -- pct create "$CTID" "$TEMPLATE" "${args[@]}"
+  msg_info "Creating LXC container ${CTID}"
+  run pct create "$CTID" "$TEMPLATE" "${args[@]}" || {
+    unset 'CREATED_CTS[-1]'   # pct removed its own leftovers; the ID may be someone else's by now
+    msg_error "Creating LXC container ${CTID} failed"
+    show_log_tail
+    exit 1
+  }
+  msg_ok "Created LXC ${CTID} (${CUR_HOSTNAME}: ${CORES} cores, ${RAM} MB, ${DISK} GB)"
 }
+
+root_storage_type() { timeout 30 pvesm status -storage "$ROOT_STORAGE" 2>/dev/null | awk -v s="$ROOT_STORAGE" '$1 == s { print $2 }'; }
 
 disable_zfs_sync() {
   [[ "$ZFS_SYNC" == disabled ]] || return 0
-  [[ "$(timeout 30 pvesm status -storage "$ROOT_STORAGE" 2>/dev/null | awk -v s="$ROOT_STORAGE" '$1 == s { print $2 }')" == zfspool ]] \
-    || return 0
+  [[ "$(root_storage_type)" == zfspool ]] || return 0
   local volid dataset
   if ! volid="$(pct config "$CTID" | sed -n 's/^rootfs: \([^,]*\).*/\1/p')" \
      || ! dataset="$(zfs list -H -o name "$(pvesm path "$volid")")"; then
@@ -830,6 +871,8 @@ write_ct_firewall() {
     echo "dhcp: 1"
     echo "ndp: 1"
     echo "macfilter: 1"
+    # Proxmox knows a static address, but not a DHCP one: there the filter would block everything.
+    [[ "${CUR_IP:-dhcp}" == dhcp ]] || echo "ipfilter: 1"
     echo
     echo "[IPSET lan_block] # private, CGNAT, link-local, multicast, broadcast"
     for net in "${PRIVATE_NETS[@]}"; do echo "$net"; done
@@ -915,7 +958,7 @@ check_isolation() {
   echo "Proxmox host ${host_ip:-?}:8006 blocked"
   if [[ -n "$gw" ]] && ! probe_blocked "$gw" 80; then echo "gateway ${gw}:80 REACHABLE"; return 2; fi
   echo "gateway ${gw:-?}:80 blocked"
-  ISO_SUMMARY="github.com reachable; host ${host_ip:-?} and gateway ${gw:-?} blocked"
+  echo "github.com reachable; host ${host_ip:-?} and gateway ${gw:-?} blocked"
 }
 
 # Why "no network": no DHCP lease, no route, or DNS unreachable. Details into
@@ -1008,15 +1051,15 @@ verify_isolation() {
   [[ "$NET_ISOLATION" == internet ]] || return 0
   local rc choice
   while true; do
-    ISO_SUMMARY="" rc=0
+    rc=0
     msg_info "Verifying network isolation"
     run check_isolation || rc=$?
-    if [[ "$rc" == 0 ]]; then msg_ok "Isolation verified: ${ISO_SUMMARY}"; return 0; fi
-    msg_error "Isolation check failed: $(tail -n1 "$LOG_FILE")"
+    if [[ "$rc" == 0 ]]; then msg_ok "Isolation verified: $(tail -n1 "$LOG_FILE" | plain)"; return 0; fi
+    msg_error "Isolation check failed: $(tail -n1 "$LOG_FILE" | plain)"
     isolation_diagnostics
     [[ "$NONINTERACTIVE" == 1 ]] && die "Network isolation could not be verified (details in ${LOG_FILE}). Re-run with NET_ISOLATION=lan to skip it."
     local what="The container cannot reach github.com:443 with the firewall rules active."
-    [[ "$rc" == 2 ]] && what="The firewall does NOT block the LAN: $(tail -n1 "$LOG_FILE")."
+    [[ "$rc" == 2 ]] && what="The firewall does NOT block the LAN: $(tail -n1 "$LOG_FILE" | plain)."
     choice="$(w_menu "${what}
 
 Details (and the rules) are in ${LOG_FILE}.
@@ -1123,7 +1166,7 @@ deploy_repo() {
   src_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
   if [[ -n "$src_dir" && -f "${src_dir}/lxc/setup.sh" ]]; then
     step "Copying local checkout" "Deployed scripts from ${src_dir}" \
-      -- bash -c "tar -C '$src_dir' -czf - . | pct exec '$CTID' -- ${CT_ENV[*]} bash -c 'mkdir -p ${CT_REPO_DIR} && tar -xzf - -C ${CT_REPO_DIR}'"
+      -- env -i "PATH=$PATH" bash -c "tar -C '$src_dir' -czf - . | pct exec '$CTID' -- ${CT_ENV[*]} bash -c 'mkdir -p ${CT_REPO_DIR} && tar -xzf - -C ${CT_REPO_DIR}'"
   else
     step "Downloading installer scripts" "Deployed scripts (${REPO_BRANCH})" \
       -- ct "$CTID" git clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" "$CT_REPO_DIR"
@@ -1142,7 +1185,7 @@ Common fix on Proxmox: run the LXC with an unconfined AppArmor profile
 (lxc.apparmor.profile: unconfined). This lowers isolation between the
 container and the host.
 
-Apply the fix and retry?" 1 || die "Docker not working - aborted."
+Apply the fix and retry?" "$([[ "${APPARMOR_UNCONFINED:-}" == 1 ]] && echo 1 || echo 0)" || die "Docker not working - aborted. APPARMOR_UNCONFINED=1 applies the fix without asking."
     step "Stopping container ${CTID}" "Stopped container ${CTID}" -- pct stop "$CTID"
     echo "lxc.apparmor.profile: unconfined" >>"/etc/pve/lxc/${CTID}.conf"
     msg_ok "Applied AppArmor fix"
@@ -1185,19 +1228,16 @@ push_bootstrap() {   # uses CTID, CUR_PREFIX
 }
 
 register_runners() {   # uses CTID, CUR_PREFIX
-  local rc
+  local rc names before=("${REGISTERED_RUNNERS[@]}")
   while true; do
     push_bootstrap
     msg_info "Registering runner(s) with GitHub" '^(==> |√|Runner successfully)'
     rc=0
     run ct "$CTID" bash "${CT_REPO_DIR}/lxc/setup.sh" register /root/.gha-bootstrap.env || rc=$?
-    if [[ "$rc" == 0 ]]; then
-      local names; names="$(ct "$CTID" bash -c 'ls /etc/gha-runners/runners/ | sed -n "s/\.env$//p" | paste -sd, -')"
-      local -a list; IFS=, read -ra list <<<"$names"
-      REGISTERED_RUNNERS+=("${list[@]}")
-      msg_ok "Registered runner(s): ${names}"
-      return 0
-    fi
+    names="$(ct_runners "$CTID" | xargs)" || true   # also after a failure: some may be registered already
+    # shellcheck disable=SC2206  # names have no spaces or globs
+    REGISTERED_RUNNERS=("${before[@]}" $names)
+    if [[ "$rc" == 0 ]]; then msg_ok "Registered runner(s): ${names// /,}"; return 0; fi
     if [[ "$rc" == 4 ]]; then   # setup.sh: name already exists in GitHub
       msg_warn "A runner named '${CUR_PREFIX}...' already exists in GitHub"
       [[ "$NONINTERACTIVE" == 1 ]] && die "Choose another RUNNER_PREFIX."
@@ -1209,15 +1249,12 @@ Enter a different runner name:" "${CUR_PREFIX}-b" valid_name \
     fi
     msg_error "Registering runner(s) failed (exit ${rc})"
     show_log_tail
-    exit "$rc"
-  done
-}
+    [[ "$NONINTERACTIVE" == 1 || "$RUNNER_EPHEMERAL" == 1 ]] && exit "$rc"
+    ask_token "Registering failed, details are in ${LOG_FILE}.
+Try again with a new token (Esc = stop).
 
-runner_names_for() {   # runner_names_for <prefix>
-  local n i out=(); n="$(runners_per_ct)"
-  if (( n == 1 )); then echo "$1"; return; fi
-  for ((i = 1; i <= n; i++)); do out+=("$1-$i"); done
-  (IFS=', '; echo "${out[*]}")
+"
+  done
 }
 
 provision_ct() {   # provision_ct <index>
@@ -1272,7 +1309,9 @@ finish_all() {
   image="quavon/gha-runner:${RUNNER_FLAVOR}"   # may have changed to standard
   for id in "${PLAN_IDS[@]:1}"; do
     msg_info "Copying image to container ${id}"
-    if run bash -c "pct exec '$first' -- ${CT_ENV[*]} docker save '$image' | pct exec '$id' -- ${CT_ENV[*]} docker load"; then
+    if run env -i "PATH=$PATH" bash -c "pct exec '$first' -- ${CT_ENV[*]} docker save '$image' | pct exec '$id' -- ${CT_ENV[*]} docker load"; then
+      # The build may have switched to 'standard'.
+      run ct "$id" sed -i -e "s|^RUNNER_FLAVOR=.*|RUNNER_FLAVOR=${RUNNER_FLAVOR}|" -e "s|^RUNNER_IMAGE=.*|RUNNER_IMAGE=${image}|" /etc/gha-runners/config.env
       msg_ok "Copied image to container ${id}"
     else
       msg_warn "Copy to ${id} failed, building there instead"
@@ -1284,8 +1323,8 @@ finish_all() {
   for id in "${PLAN_IDS[@]}"; do
     step "Starting runners in container ${id}" "Started runners in container ${id}" \
       -- ct "$id" bash "${CT_REPO_DIR}/lxc/setup.sh" start
-    wait_online "$id" || true
   done
+  for id in "${PLAN_IDS[@]}"; do wait_online "$id" || true; done
 }
 
 # The runner prints "Listening for Jobs" once it is connected to GitHub.
@@ -1293,7 +1332,7 @@ wait_online() {   # wait_online <ctid> [only log lines since "YYYY-MM-DD HH:MM:S
   local id="$1" since=(-n 200) name names _ total online where="" logs="gha-runners logs <name>"
   [[ -n "${2:-}" ]] && since=(--since "$2")
   [[ "$id" == local ]] || where=" in ${id}" logs="pct exec ${id} -- /usr/local/bin/${logs}"
-  names="$(ct "$id" bash -c 'ls /etc/gha-runners/runners/ | sed -n "s/\.env$//p"')"
+  names="$(ct_runners "$id")" || { msg_error "Could not list the runners${where}"; return 1; }
   total="$(wc -w <<<"$names")"
   msg_info "Waiting for runner(s)${where} to connect to GitHub"
   for _ in $(seq 1 45); do
@@ -1312,14 +1351,36 @@ wait_online() {   # wait_online <ctid> [only log lines since "YYYY-MM-DD HH:MM:S
 # ------------------------------------------------------------- shared cache --
 # One directory on the host, bind-mounted into every runner LXC, holds their
 # actions cache, Docker Hub mirror, package and Git caches. On ZFS it is a
-# dataset with a quota; otherwise a directory, if the disk has room for it.
+# dataset with a quota; otherwise a disk image of that size, so that jobs
+# can't fill the host's disk.
 SHARED_CACHE_HOST="${SHARED_CACHE_HOST:-/var/lib/gha-runners-cache}"
 SHARED_CACHE_CT=/var/lib/gha-runners/shared
 
 ct_conf() { pve 20 pct config "$1"; }
 
+check_cache_space() {   # check_cache_space <GB>
+  local free; free="$(df -BG --output=avail "${SHARED_CACHE_HOST%/*}" | tail -1 | tr -dc 0-9)"
+  (( free >= $1 + 10 )) || die "${SHARED_CACHE_HOST%/*} has ${free} GB free; the shared cache needs $1 GB plus 10 GB to spare.
+Set SHARED_CACHE_GB lower, or SHARED_CACHE_HOST to a directory on a bigger disk."
+}
+
+create_cache_image() {   # create_cache_image <file>
+  # 0700: if the mount is ever missing, unprivileged containers can't write to the host's disk instead
+  truncate -s "${SHARED_CACHE_GB}G" "$1" && chmod 600 "$1" && mkfs.ext4 -q -F -m 0 "$1" \
+    && mkdir -m 0700 "$SHARED_CACHE_HOST" \
+    && echo "$1 ${SHARED_CACHE_HOST} ext4 loop,nosuid,nodev,noatime,discard,nofail,x-systemd.before=pve-guests.service 0 0" >>/etc/fstab \
+    && mount "$SHARED_CACHE_HOST"
+}
+
+grow_cache_image() {   # grow_cache_image <file>
+  local dev
+  dev="$(findmnt -n -o SOURCE "$SHARED_CACHE_HOST")" && truncate -s ">${SHARED_CACHE_GB}G" "$1" \
+    && losetup -c "$dev" && resize2fs "$dev"
+}
+
 prepare_shared_cache() {   # prepare_shared_cache <ctid>...
-  local id priv="" p volid dataset free budget conf
+  local id priv="" p volid dataset budget conf img="${SHARED_CACHE_HOST}.img"
+  [[ "$SHARED_CACHE_HOST" =~ ^(/[A-Za-z0-9._-]+)+$ ]] || die "SHARED_CACHE_HOST must be an absolute path without spaces."
   for id in "$@"; do
     conf="$(ct_conf "$id")"
     grep -q '^lxc\.idmap' <<<"$conf" && die "CT ${id} has its own lxc.idmap: a shared cache needs the default ID mapping."
@@ -1328,9 +1389,10 @@ prepare_shared_cache() {   # prepare_shared_cache <ctid>...
     priv="$p"
   done
   dataset="$(zfs list -H -o name,mountpoint 2>/dev/null | awk -v m="$SHARED_CACHE_HOST" '$2 == m { print $1 }' || true)"
-  # Jobs have root on the shared directory: a budget-gb found there must not raise the ZFS quota.
+  # Jobs have root on the shared directory: a budget-gb found there must not raise the quota.
   if [[ -z "${SHARED_CACHE_GB:-}" ]]; then
     if [[ -n "$dataset" ]]; then SHARED_CACHE_GB="$(zfs get -Hp -o value quota "$dataset" | awk '{ print int($1 / 1073741824) }')"
+    elif [[ -f "$img" ]]; then SHARED_CACHE_GB=$(( $(stat -c %s "$img") / 1073741824 ))
     elif [[ -f "${SHARED_CACHE_HOST}/budget-gb" ]]; then SHARED_CACHE_GB="$(dd if="${SHARED_CACHE_HOST}/budget-gb" iflag=nofollow,nonblock bs=16 count=1 2>/dev/null | tr -d '\0' || true)"; fi
     valid_posint "${SHARED_CACHE_GB:-}" || SHARED_CACHE_GB=30
   fi
@@ -1343,11 +1405,16 @@ prepare_shared_cache() {   # prepare_shared_cache <ctid>...
         -- zfs create -o mountpoint="$SHARED_CACHE_HOST" -o sync=disabled -o atime=off "$dataset"
     else
       dataset=""
-      free="$(df -BG --output=avail "${SHARED_CACHE_HOST%/*}" | tail -1 | tr -dc 0-9)"
-      (( free >= SHARED_CACHE_GB + 10 )) || die "${SHARED_CACHE_HOST%/*} has ${free} GB free; the shared cache needs ${SHARED_CACHE_GB} GB plus 10 GB to spare.
-Set SHARED_CACHE_GB lower, or SHARED_CACHE_HOST to a directory on a bigger disk."
-      mkdir -p "$SHARED_CACHE_HOST"
+      check_cache_space "$SHARED_CACHE_GB"
+      step "Creating a ${SHARED_CACHE_GB} GB disk image for the shared cache" "Created ${img}" -- create_cache_image "$img"
     fi
+  elif [[ -f "$img" ]]; then
+    mountpoint -q "$SHARED_CACHE_HOST" || run mount "$SHARED_CACHE_HOST"
+    if (( $(stat -c %s "$img") < SHARED_CACHE_GB * 1073741824 )); then
+      check_cache_space $(( SHARED_CACHE_GB - $(stat -c '%b * %B' "$img") / 1073741824 ))
+    fi
+    # Every time: it also finishes a resize that failed halfway.
+    run grow_cache_image "$img" || die "Could not resize ${img} to ${SHARED_CACHE_GB} GB (see ${LOG_FILE})."
   fi
   [[ -z "$dataset" ]] || run zfs set quota="${SHARED_CACHE_GB}G" "$dataset"
   # mv replaces a symlink a job put there; writing to the path would follow it on the host.
@@ -1363,10 +1430,7 @@ Set SHARED_CACHE_GB lower, or SHARED_CACHE_HOST to a directory on a bigger disk.
 
 attach_shared_cache() {   # attach_shared_cache <ctid>
   local id="$1" i=0 conf
-  if ! conf="$(ct_conf "$id")"; then
-    ct "$id" /usr/local/bin/gha-runners start >/dev/null 2>&1 || true
-    die "Could not read the config of CT ${id} (pct config ${id})."
-  fi
+  conf="$(ct_conf "$id")" || die "Could not read the config of CT ${id} (pct config ${id})."
   grep -q "^mp[0-9]*: ${SHARED_CACHE_HOST},mp=${SHARED_CACHE_CT}" <<<"$conf" && return 0
   while grep -q "^mp${i}:" <<<"$conf"; do i=$((i + 1)); done
   step "Mounting the shared cache in CT ${id}" "Mounted the shared cache in CT ${id} (mp${i})" \
@@ -1375,13 +1439,22 @@ attach_shared_cache() {   # attach_shared_cache <ctid>
 
 # Stops each runner of the LXC as soon as it has no job.
 drain_ct() {   # drain_ct <ctid>
-  local id="$1" n pending=() left
-  read -ra pending <<<"$(ct "$id" bash -c 'ls /etc/gha-runners/runners/ | sed -n "s/\.env$//p"' | xargs)"
+  local id="$1" n names pending=() left state
+  names="$(ct_runners "$id")" || die "CT ${id}: could not list its runners"
+  read -ra pending <<<"${names//$'\n'/ }"
+  DRAINED_CT="$id"
   while true; do
     left=()
     for n in "${pending[@]}"; do
-      if ct "$id" bash -c "test -e \"\$(sed -n 's/^RUNNER_DIR=//p' /etc/gha-runners/runners/${n}.env)/.gha-job-running\""; then left+=("$n")
-      else ct "$id" systemctl stop "gha-runner@${n}"; fi
+      # The busy mark comes after the actions are downloaded; the job's worker process runs from the start.
+      # shellcheck disable=SC2016  # expands in the container
+      state="$(ct "$id" bash -c 'd="$(sed -n "s/^RUNNER_DIR=//p" "/etc/gha-runners/runners/$1.env")"
+        if [[ -e "$d/.gha-job-running" ]] || pgrep -f "^$d/bin[^/]*/Runner[.]Worker" >/dev/null; then echo busy; else echo idle; fi' _ "$n" 2>>"$LOG_FILE")" || true
+      case "$state" in
+        idle) run ct "$id" systemctl stop "gha-runner@${n}" ;;
+        busy) left+=("$n") ;;
+        *) die "CT ${id}: could not tell whether ${n} is running a job" ;;
+      esac
     done
     pending=("${left[@]}")
     (( ${#pending[@]} )) || break
@@ -1395,11 +1468,23 @@ wait_docker() {   # wait_docker <ctid>
   local _
   msg_info "Waiting for Docker in CT ${1}"
   for _ in $(seq 1 60); do
-    ct "$1" systemctl is-active --quiet docker 2>/dev/null && { msg_ok "Docker is up in CT ${1}"; return 0; }
+    ct "$1" systemctl is-active --quiet docker >/dev/null 2>&1 && { msg_ok "Docker is up in CT ${1}"; return 0; }
     sleep 3
   done
   die "Docker did not start in CT ${1}"
 }
+
+# `gha-runners update` of v0.1.0 can't leave the release tag it was cloned from.
+leave_old_release() {   # leave_old_release <ctid|local>
+  ct "$1" bash -c 'cd "$1" && ! git symbolic-ref -q HEAD && git describe --tags --exact-match || exit 0
+    tag="$(git ls-remote --tags --refs --sort=-v:refname origin "v*" | sed -n "s|.*refs/tags/\(v[0-9.]*\)$|\1|p" | sed -n 1p)"
+    [[ -n "$tag" ]] && git fetch --depth 1 origin "+refs/tags/$tag:refs/tags/$tag" && git checkout -q --detach "$tag" \
+      && git config remote.origin.fetch "+refs/tags/$tag:refs/tags/$tag"' _ "$CT_REPO_DIR"   # that CLI still runs git pull
+}
+
+# A container started before the cache was mounted on the host sees the empty directory below it.
+# shellcheck disable=SC2016  # expands in the container
+cache_attached() { run ct "$1" bash -c 'mountpoint -q "$1" && test -w "$1" && test -f "$1/budget-gb"' _ "$SHARED_CACHE_CT"; }
 
 # install.sh update|share-cache <ctid>...: one LXC after another, so the
 # others keep taking jobs; stops at the first LXC that doesn't come back.
@@ -1411,7 +1496,7 @@ host_command() {
   preflight
   for id in "$@"; do
     [[ "$(pve 20 pct status "$id" 2>/dev/null)" == *running* ]] || die "CT ${id} does not exist or is not running."
-    ct "$id" test -x /usr/local/bin/gha-runners || die "CT ${id} has no runners installed by this project."
+    run ct "$id" test -x /usr/local/bin/gha-runners || die "CT ${id} has no runners installed by this project."
   done
   [[ "$cmd" == share-cache ]] && prepare_shared_cache "$@"
   for id in "$@"; do
@@ -1420,24 +1505,24 @@ host_command() {
     drain_ct "$id"
     if [[ "$cmd" == share-cache ]]; then
       attach_shared_cache "$id"
-      if ! ct "$id" mountpoint -q "$SHARED_CACHE_CT"; then
+      if ! cache_attached "$id"; then
         step "Restarting CT ${id} to mount the shared cache" "Restarted CT ${id}" -- pct reboot "$id"
         wait_docker "$id"
         drain_ct "$id"
-        ct "$id" mountpoint -q "$SHARED_CACHE_CT" || die "The shared cache is not mounted in CT ${id} (pct config ${id})."
+        cache_attached "$id" || die "The shared cache is not usable in CT ${id} (pct config ${id})."
       fi
     fi
-    since="$(ct "$id" date '+%F %T')"
+    since="$(ct "$id" date '+%F %T' 2>>"$LOG_FILE")"
     msg_info "Updating CT ${id}" '(^==> |Pulling )'
-    if ! run ct "$id" /usr/local/bin/gha-runners update; then
+    if ! { run leave_old_release "$id" && run ct "$id" /usr/local/bin/gha-runners update; }; then
       msg_error "Updating CT ${id} failed"
       show_log_tail
-      run ct "$id" /usr/local/bin/gha-runners start || true
       exit 1
     fi
+    DRAINED_CT=""
     msg_ok "Updated CT ${id}"
     wait_online "$id" "$since" || exit 1
-    ct "$id" /usr/local/bin/gha-runners doctor 2>/dev/null | grep -E '^(shared caches|[a-z]+ cache) ' | sed 's/^/   /' || true
+    ct "$id" /usr/local/bin/gha-runners doctor 2>/dev/null | grep -E '^(shared caches|[a-z]+ cache) ' | plain | sed 's/^/   /' || true
   done
   printf '\n %s✔ Done: CT %s%s\n' "$GN" "$*" "$CL"
 }
@@ -1544,6 +1629,7 @@ deploy_local() {
     [[ "$src_dir" == "$CT_REPO_DIR" ]] || step "Copying local checkout" "Deployed scripts from ${src_dir}" \
       -- bash -c "mkdir -p '$CT_REPO_DIR' && tar -C '$src_dir' -cf - . | tar -xf - -C '$CT_REPO_DIR'"
   elif [[ -d "${CT_REPO_DIR}/.git" ]]; then
+    run leave_old_release local
     step "Updating installer scripts" "Updated scripts in ${CT_REPO_DIR}" -- git -C "$CT_REPO_DIR" pull --ff-only
   else
     step "Downloading installer scripts" "Deployed scripts (${REPO_BRANCH})" \
@@ -1553,6 +1639,7 @@ deploy_local() {
 
 host_install() {
   if compgen -G "/etc/gha-runners/runners/*.env" >/dev/null && command -v gha-runners >/dev/null; then
+    run leave_old_release local
     exec gha-runners update
   fi
   header
@@ -1573,7 +1660,7 @@ Proceed?" 1 || exit_cancel
   msg_ok "GitHub target: ${GH_URL}"
   ask_host_settings
   header
-  [[ "$FANCY" == 1 ]] && tput civis 2>/dev/null
+  [[ "$FANCY" == 1 ]] && { tput civis 2>/dev/null || true; }
   printf ' %sLog: %s%s\n\n' "$DIM" "$LOG_FILE" "$CL"
   deploy_local
   local rc=0
@@ -1612,7 +1699,7 @@ summary() {
   local i id ip rows=""
   for i in "${!PLAN_IDS[@]}"; do
     id="${PLAN_IDS[$i]}"
-    ip="$(ct "$id" hostname -I | awk '{print $1}')"
+    ip="$(ct "$id" hostname -I 2>/dev/null | awk '{print $1}' | plain)"
     rows+="    CT ${id}  ${PLAN_NAMES[$i]}  ${ip}
 "
   done
@@ -1647,6 +1734,7 @@ main() {
   esac
   # Running inside an existing installation = update it (helper-script convention).
   if ! command -v pveversion >/dev/null && command -v gha-runners >/dev/null; then
+    run leave_old_release local
     exec gha-runners update
   fi
   header
@@ -1661,7 +1749,7 @@ main() {
   ask_settings
   confirm
   header
-  [[ "$FANCY" == 1 ]] && tput civis 2>/dev/null
+  [[ "$FANCY" == 1 ]] && { tput civis 2>/dev/null || true; }
   printf ' %sLog: %s%s\n\n %sPreparation%s\n' "$DIM" "$LOG_FILE" "$CL" "$BL" "$CL"
   ensure_template
   local i

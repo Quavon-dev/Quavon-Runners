@@ -12,7 +12,7 @@ Thanks for helping out. Bug reports, fixes and features are welcome.
 Everything runs in Docker on any machine; no Proxmox host is needed.
 
 ```bash
-tests/run.sh               # shellcheck + unit tests + end-to-end installer runs (~5 min)
+tests/run.sh               # shellcheck + unit tests + end-to-end installer runs (~3 min)
 tests/run.sh e2e NAME      # a single end-to-end case, e.g. tests/run.sh e2e happy_shared
 tests/lxc/run.sh           # LXC integration: real Docker, systemd units, image build (~20 min, privileged Docker)
 ```

@@ -1,10 +1,11 @@
 #!/bin/bash
 # Fake pct: records calls, keeps container state, simulates what runs inside.
 source "$(dirname "$0")/_common"
-log "pct $*"
+log "pct $*"; env >"$S/pct-env"
 cmd="$1"; shift
 case "$cmd" in
   create)
+    flag create-fail && { echo "unable to create CT $1" >&2; exit 255; }
     id="$1"; grep -qx "$id" "$S/ids" && { echo "CT $id already exists" >&2; exit 2; }
     echo "$id" >>"$S/ids"; printf '%s\n' "$@" >"$S/ct-$id.create"; sleep 0.3 ;;
   start|stop) sleep 0.2 ;;
@@ -32,6 +33,7 @@ case "$cmd" in
       echo "NO-ENV" >>"$S/ct-exec-without-env"
     fi
     a="$*"
+    flag escape-output && [[ "$a" == *"test -x"* || "$a" == *"date "* ]] && printf '\e]52;c;ZXZpbA==\a' >&2
     case "$a" in
       *"_ github.com 443"*) flag no-internet && exit 1; exit 0 ;;
       *"_ "*" 8006"*) flag leaky-firewall && exit 0; exit 1 ;;
@@ -63,9 +65,11 @@ case "$cmd" in
           if flag clash-once && [[ ! -f "$S/clash-done" ]]; then
             touch "$S/clash-done"; echo "A runner exists with the same name $n."; exit 4
           fi
+          if flag token-expired && ((i == 2)) && [[ ! -f "$S/token-done" ]]; then
+            touch "$S/token-done"; echo "registration failed - is the token expired?"; exit 1
+          fi
           echo "√ Runner successfully added"; echo "$n" >>"$S/ct-$id-runners"
         done ;;
-      *"ls /etc/gha-runners/runners/"*"paste"*) paste -sd, - <"$S/ct-$id-runners" ;;
       *"ls /etc/gha-runners/runners/"*) cat "$S/ct-$id-runners" ;;
       *"gha-runners build --flavor full"*)
         echo "#20 6.082  liboss4-salsa-asound2 : Conflicts: libasound2"; exit 1 ;;
@@ -77,10 +81,9 @@ case "$cmd" in
       *"setup.sh start"*) [[ -f "$S/ct-$id-image" ]] || { echo "image missing in $id" >&2; exit 1; }; echo "started" ;;
       *journalctl*) echo "√ Connected to GitHub"; echo "Listening for Jobs" ;;
       *".gha-job-running"*)
-        flag busy-once && [[ ! -f "$S/busy-done" ]] && { touch "$S/busy-done"; exit 0; }
-        exit 1 ;;
+        if flag busy || { flag busy-once && [[ ! -f "$S/busy-done" ]]; }; then touch "$S/busy-done"; echo busy; else echo idle; fi ;;
       *"mountpoint -q"*) flag mount-after-reboot && [[ ! -f "$S/rebooted-$id" ]] && exit 1; exit 0 ;;
-      *"gha-runners update"*) flag update-fail && { echo "E: update broke"; exit 1; }; echo "==> Installing gha-runners CLI and systemd units" ;;
+      *"gha-runners update"*) flag escape-output && printf 'E: \e]52;c;ZXZpbA==\a\e[2Jupdate broke\n' && exit 1; flag update-fail && { echo "E: update broke"; exit 1; }; echo "==> Installing gha-runners CLI and systemd units" ;;
       *) sleep 0.1 ;;
     esac ;;
 esac

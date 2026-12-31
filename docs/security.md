@@ -27,8 +27,12 @@
   cache and the runner image. Install repositories that don't trust each other separately,
   without `share-cache`.
 - If Docker can't start containers in the LXC (a known AppArmor issue on some PVE
-  versions), the installer offers `lxc.apparmor.profile: unconfined`, but only
-  after you confirm it.
+  versions), the installer offers `lxc.apparmor.profile: unconfined`. The default answer
+  is No; a non-interactive install needs `APPARMOR_UNCONFINED=1`.
+- With network isolation and a static `NET_IP`, new LXCs can only send from that address. With DHCP, jobs can take
+  other addresses on the bridge's network; put the LXC on its own VLAN if that matters.
+- Keep the LXC unprivileged (the default). In a privileged one (`UNPRIVILEGED=0`), root in
+  a job is root on the Proxmox host as soon as it gets out of the container.
 - `full-plus` runners allow io_uring in their seccomp profile (see [io_uring](images.md#io_uring)).
 
 Without Proxmox there is no host firewall and jobs get root on the whole machine:

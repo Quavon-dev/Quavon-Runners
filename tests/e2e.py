@@ -42,6 +42,8 @@ def reset_host(cluster_fw=True, flags=()):
         with open("/etc/pve/firewall/cluster.fw", "w") as fh:
             fh.write("[OPTIONS]\nenable: 1\n")
     shutil.rmtree("/var/lib/gha-runners-cache", ignore_errors=True)
+    if os.path.exists("/var/lib/gha-runners-cache.img"):
+        os.remove("/var/lib/gha-runners-cache.img")
     for f in os.listdir("/tmp"):
         if f.startswith("gha-runners-install-"):
             os.remove(f"/tmp/{f}")
@@ -202,6 +204,8 @@ def case_happy_shared():
         check(arg in create, f"pct create missing {arg!r}")
     check("zfs " not in calls(), "ZFS tuning ran on LVM-thin storage")
     fw = read("/etc/pve/firewall/100.fw")
+    check("Isolation verified: github.com reachable; host" in out, "isolation result not shown")
+    check("ipfilter" not in fw, "ipfilter blocks a DHCP address")
     check("policy_in: DROP" in fw and "OUT REJECT -dest +lan_block" in fw and "8000::/1" in fw, "firewall rules wrong")
     boot = read(f"{STATE}/ct-100-bootstrap")
     check("RUNNER_LABELS=docker\n" in boot, f"labels not normalized: {boot}")
@@ -277,6 +281,7 @@ def case_separate_static_ip():
         check(read(f"{STATE}/ct-{ctid}-runners").split() == [f"gha-runners-{n}"], f"CT {ctid} runner wrong")
         check(os.path.exists(f"{STATE}/ct-{ctid}-image"), f"image missing in {ctid}")
         check("10.0.0.5" in read(f"/etc/pve/firewall/{ctid}.fw"), "LAN exception missing")
+        check("ipfilter: 1" in read(f"/etc/pve/firewall/{ctid}.fw"), "a static address must be enforced")
         check(f"zfs set sync=disabled tank/subvol-{ctid}-disk-0" in calls(), f"ZFS sync writes not disabled for {ctid}")
     check(calls().count("gha-runners build") == 1, "image must be built once and copied")
     check("Copied image to container 103" in out and "Copied image to container 104" in out, "image copy not shown")
@@ -318,11 +323,125 @@ def case_failure_keep_container():
 def case_apparmor_fallback():
     reset_host(flags=["apparmor"])
     c = new_child()
-    drive(c, wizard(extra=[(r"Apply the fix and retry", ENTER)]), until=r"are online")
+    drive(c, wizard(extra=[(r"Apply the fix and retry", TAB + ENTER)]), until=r"are online")
     rc = finish(c)
     check(rc == 0, f"exit {rc}")
     check("lxc.apparmor.profile: unconfined" in read("/etc/pve/lxc/100.conf"), "apparmor fix not written")
     check("✔ Installed Docker" in transcript(c), "docker not installed after retry")
+    reset_host(flags=["apparmor"])
+    rc, out = noninteractive()
+    check(rc != 0 and "APPARMOR_UNCONFINED=1" in out, f"no hint how to allow it\n{out[-1000:]}")
+    check("unconfined" not in read("/etc/pve/lxc/100.conf"), "AppArmor turned off without consent")
+    reset_host(flags=["apparmor"])
+    rc, out = noninteractive(APPARMOR_UNCONFINED=1)
+    check(rc == 0 and "unconfined" in read("/etc/pve/lxc/100.conf"), f"consent ignored\n{out[-1000:]}")
+
+
+def noninteractive(**extra):
+    settings = dict(NONINTERACTIVE=1, GH_URL="https://github.com/example-org/example-repo", GH_TOKEN=TOKEN)
+    return host_command(**{**settings, **extra})
+
+
+def case_foreign_guest_is_never_destroyed():
+    reset_host()
+    open(f"{STATE}/ids", "w").write("150\n")
+    rc, out = noninteractive(CTID=150)
+    check(rc != 0 and "Container ID 150 is invalid or already in use" in out, f"used ID accepted\n{out[-1000:]}")
+    # taken between the check and the create
+    reset_host(flags=["create-fail"])
+    c = new_child()
+    drive(c, wizard())
+    check(finish(c) != 0 and "Destroy the container" not in transcript(c), "offered to destroy after pct create failed")
+    # taken while the dialogs were open
+    reset_host()
+    c = new_child()
+    drive(c, [(p, k) if p != r"Ready to create" else (p, lambda _: (open(f"{STATE}/ids", "a").write("100\n"), ENTER)[1])
+              for p, k in wizard()])
+    rc = finish(c)
+    check(rc != 0 and "was taken in the meantime" in transcript(c), f"exit {rc}")
+    check("Destroy the container" not in transcript(c) and "pct destroy" not in calls(), "offered to destroy a foreign guest")
+
+
+def case_settings_from_environment_are_checked():
+    reset_host(flags=["two-storages"])
+    rc, out = noninteractive(RUNNER_FLAVOR="fullplus")
+    check(rc != 0 and "RUNNER_FLAVOR must be" in out, "unknown flavor accepted")
+    rc, out = noninteractive(RUNNER_COUNT=2, LAYOUT="separate", NET_IP="192.168.1.253/24", NET_GW="192.168.1.254")
+    check(rc != 0 and "would get the gateway's address" in out, "gateway address handed to a container")
+    check(read(f"{STATE}/ids") == "", "container created despite invalid settings")
+    rc, out = noninteractive(ROOT_STORAGE="tank", RUNNER_COUNT=1)
+    check(rc == 0 and "tank:" in read(f"{STATE}/ct-100.create"), f"ROOT_STORAGE ignored\n{out[-1000:]}")
+
+
+def case_cache_image_without_zfs():
+    reset_host(flags=["no-zfs", "small-disk"])
+    rc, out = noninteractive(RUNNER_COUNT=2, LAYOUT="separate")
+    check(rc != 0 and "the shared cache needs 30 GB" in out and read(f"{STATE}/ids") == "", f"space checked too late\n{out[-1000:]}")
+    reset_host(flags=["no-zfs"])
+    rc, out = noninteractive(RUNNER_COUNT=2, LAYOUT="separate", SHARED_CACHE_GB=2)
+    check(rc == 0, f"exit {rc}\n{out[-2000:]}")
+    check(os.path.getsize("/var/lib/gha-runners-cache.img") == 2 * 1024**3, "disk image has the wrong size")
+    check(read("/etc/fstab").count("/var/lib/gha-runners-cache.img /var/lib/gha-runners-cache ext4 loop,nosuid,nodev") == 1, "fstab entry")
+    check("mount /var/lib/gha-runners-cache" in calls(), "image not mounted")
+    check("resize2fs" in calls(), "a resize that failed halfway is never finished")
+    reset_host(flags=["no-zfs", "small-disk"])
+    existing_cts(124)
+    os.mkdir("/var/lib/gha-runners-cache")
+    open("/var/lib/gha-runners-cache.img", "w").close()
+    rc, out = host_command("share-cache", "124", SHARED_CACHE_GB=60)
+    check(rc != 0 and "the shared cache needs 60 GB" in out, f"grew without room\n{out[-1000:]}")
+    check(os.path.getsize("/var/lib/gha-runners-cache.img") == 0, "image grown despite the full disk")
+
+
+def case_expired_token_is_asked_again():
+    reset_host(flags=["token-expired"])
+    c = new_child()
+    drive(c, wizard(extra=[(r"Try again with a new token", TOKEN + ENTER)]), until=r"are online")
+    check(finish(c) == 0, "exit")
+    check(read(f"{STATE}/ct-100-runners").split() == ["gha-runners-1", "gha-runners-2"], "second try registered the wrong runners")
+    reset_host(flags=["token-expired"])
+    c = new_child()
+    drive(c, wizard() + [(r"Try again with a new token", ESC), (r"Destroy the container", TAB + ENTER)])
+    finish(c)
+    check("Already registered in GitHub (now offline): gha-runners-1" in transcript(c), "half-registered runner not reported")
+    assert_no_secret_leak()
+
+
+def case_terminal_without_terminfo():
+    reset_host()
+    r = subprocess.run(["bash", "-c", "TERM=no-such-terminal; source <(sed '$d' /src/install.sh); FANCY=1; trap - EXIT; "
+                        "eval \"$(grep -m1 'tput civis' /src/install.sh)\"; echo survived; trap on_exit EXIT; exit 7"],
+                       capture_output=True, text=True, env=env(), timeout=30)
+    check("survived" in r.stdout and r.returncode == 7, f"exit {r.returncode}: {r.stdout}{r.stderr}")
+
+
+def case_interrupted_update_starts_runners_again():
+    reset_host(flags=["busy"])
+    existing_cts(124)
+    c = pexpect.spawn("bash", ["-c", open(f"{ROOT}/install.sh").read(), "_", "update", "124"], cwd="/tmp", env=env(),
+                      dimensions=(40, 120), encoding="utf-8", codec_errors="replace", timeout=60)
+    c.expect("waiting for running jobs")
+    c.send(CTRL_C)
+    rc = finish(c, timeout=30)
+    check(rc == 130 and first_call("pct exec 124", "gha-runners start") >= 0, f"exit {rc}: runners left stopped")
+
+
+def case_container_output_cannot_control_the_terminal():
+    reset_host(flags=["escape-output"])
+    existing_cts(124)
+    r = subprocess.run(["bash", "-c", open(f"{ROOT}/install.sh").read(), "_", "update", "124"], cwd="/tmp",
+                       capture_output=True, text=True, timeout=60, env=env(SENTINEL="host-secret"))
+    check("update broke" in r.stderr and "\x1b]" not in r.stderr and "\x1b[2J" not in r.stderr, f"escape sequence printed: {r.stderr!r}")
+    check("host-secret" not in read(f"{STATE}/pct-env"), "the host's environment reaches the container")
+
+
+def case_runner_names_from_the_container_are_filtered():
+    reset_host()
+    existing_cts(124)
+    open(f"{STATE}/ct-124-runners", "a").write("/etc/*\n")
+    rc, out = host_command("update", "124")
+    check(rc == 0 and "Online in GitHub: r-124 (" in out, f"exit {rc}\n{out[-1000:]}")
+    check("/etc/passwd" not in calls(), "a runner name was expanded on the host")
 
 
 def case_ctrl_c_during_build():
@@ -499,6 +618,15 @@ def case_full_build_fails_fallback_to_standard():
     check("Building 'full' image failed" in out and "liboss4-salsa-asound2" in out, "build failure not shown")
     check("Built runner image quavon/gha-runner:standard" in out, "fallback to standard not used")
     check(read(f"{STATE}/destroyed") == "", "container must be kept when falling back")
+    reset_host()
+    c = new_child()
+    answers = [(p, ("\x1b[B" + ENTER) if p in (r"Runner image", r"Where should the") else k) for p, k in wizard()]
+    answers.append((r"runner image could not be built", "s" + ENTER))
+    drive(c, answers, until=r"are online", timeout=200)
+    check(finish(c) == 0, "exit")
+    check(first_call("pct exec 101", "RUNNER_IMAGE=quavon/gha-runner:standard", "config.env") >= 0, "second LXC still expects the full image")
+    starts = [first_call(f"pct exec {i}", "setup.sh start") for i in (100, 101)]
+    check(max(starts) < first_call("journalctl"), "containers must start together, then be waited for")
 
 
 def case_full_image_on_hdd_host_warns():

@@ -1,0 +1,4 @@
+#!/bin/bash
+source "$(dirname "$0")/_common"
+flag small-disk && { printf 'Avail\n12G\n'; exit 0; }
+printf 'Avail\n500G\n'

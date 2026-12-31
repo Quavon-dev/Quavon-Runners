@@ -7,7 +7,7 @@ See [CONTRIBUTING.md](../CONTRIBUTING.md) for how to propose changes.
 Everything runs in Docker on any machine. No Proxmox host is needed.
 
 ```bash
-tests/run.sh         # shellcheck + unit tests + 26 end-to-end installer runs
+tests/run.sh         # shellcheck + unit tests + end-to-end installer runs
 tests/lxc/run.sh     # inside-the-LXC side for real: Docker, systemd units, image build, runner container, shared cache across two LXCs, install.sh host on a plain Debian machine
 ```
 
